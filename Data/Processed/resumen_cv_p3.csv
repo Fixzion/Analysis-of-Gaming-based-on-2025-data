@@ -1,0 +1,11 @@
+modelo,rmse_cv,se,mejora_vs_base_pct
+Parte 2: SVM,0.318,NA,6.31
+Parte 2: kNN,0.324,NA,4.54
+Parte 3: Ridge (lambda_min),0.3247,0.001992234925906079,4.34
+Parte 3: Lasso (lambda_min),0.3251,0.001960612149304395,4.22
+Parte 3: Regresión múltiple,0.3259,0.0020554804791094463,3.99
+"Parte 3: GLM Gaussiano, enlace log",0.3259,0.0020554804791094463,3.99
+"Parte 3: GLM Gamma, enlace log",0.3259,0.00208710325571113,3.99
+Parte 3: GLM fraccional (logit),0.326,0.002023857702507763,3.96
+Parte 2: Regresión múltiple,0.326,NA,3.96
+Parte 2: Árbol,0.327,NA,3.66

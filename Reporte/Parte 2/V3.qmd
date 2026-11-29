@@ -1,0 +1,1069 @@
+---
+title: "Analysis-of-Gaming-based-on-2025-data (Parte 3)"
+author: "Oscar Romero Mendoza"
+format:
+  html:
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# Librerias
+
+```{r}
+#| label: p3-librerias
+library(tidyverse)
+library(janitor)
+library(here)
+library(caret)
+library(glmnet)
+```
+
+# Parte 3: modelos lineales regularizados y GLMs
+
+## Objetivo
+
+La parte 2 mostró que la ingeniería de características mejoró sobre todo al SVM (RMSE de prueba 0.319), mientras que la regresión múltiple (0.328) y el kNN (0.327) casi no cambiaron frente a la parte 1. Esta parte pone a prueba **el mismo conjunto de variables de la parte 2** con modelos lineales más avanzados: ridge, lasso y modelos lineales generalizados (GLM). La pregunta es si regularizar los 136 predictores, o cambiar la familia y el enlace del modelo, aprovecha mejor la señal que la regresión múltiple.
+
+Decisiones de diseño:
+
+- **No se modifican las variables.** Se usan tal cual los archivos guardados al final de la ingeniería de características. Así, cualquier diferencia respecto a la parte 2 se atribuye al modelo y no a un cambio simultáneo de datos.
+- **Mismo split y mismos pliegues** de la parte 2, para que la comparación sea sobre los mismos juegos.
+- **Modelos permitidos:** ridge, lasso y GLMs. Los ensambles, los *stacks* y el elastic net quedan fuera por restricción del proyecto.
+- **El conjunto de prueba se usa una sola vez**, al final, como en la parte 2.
+
+| Modelo | Idea | Qué se ajusta |
+|------------------|------------------------------------|------------------|
+| Ridge | Regresión lineal con penalización L2: encoge los coeficientes sin eliminarlos | `lambda` |
+| Lasso | Penalización L1: encoge y lleva algunos coeficientes a cero (selección de variables) | `lambda` |
+| GLM Gaussiano (identidad) | Regresión múltiple de la parte 2 (referencia) | Nada |
+| GLM Gaussiano (log) | Media multiplicativa: el efecto de cada variable es un cambio porcentual | Nada |
+| GLM Gamma (log) | Respuesta positiva con varianza que crece con la media | Nada |
+| GLM fraccional (logit) | Media acotada entre los límites del rating | Nada |
+
+## Selección: datos de partida
+
+Los datos de partida son los guardados al final de la ingeniería de características de la parte 2: `gaming_2025_fe_train.csv` y `gaming_2025_fe_test.csv`. Ya contienen los predictores numéricos, sin NA, y las columnas inútiles ya fueron filtradas con `train`.
+
+```{r}
+#| label: p3-lectura
+ruta_fe_train <- here("Data", "Processed", "gaming_2025_fe_train.csv")
+ruta_fe_test  <- here("Data", "Processed", "gaming_2025_fe_test.csv")
+
+train_fe <- read_csv(ruta_fe_train, show_col_types = FALSE)
+test_fe  <- read_csv(ruta_fe_test,  show_col_types = FALSE)
+
+c(filas_train = nrow(train_fe), filas_test = nrow(test_fe))
+c(columnas_train = ncol(train_fe), columnas_test = ncol(test_fe))
+```
+
+```{r}
+#| label: p3-verificacion
+# Mismas columnas y mismo orden en ambos conjuntos
+stopifnot(identical(names(train_fe), names(test_fe)))
+
+# Sin pérdida de filas y sin traslape de id
+stopifnot(nrow(train_fe) + nrow(test_fe) == 8963)
+length(intersect(train_fe$id, test_fe$id))     # debe ser 0
+anyDuplicated(c(train_fe$id, test_fe$id))      # debe ser 0
+
+# Sin NA y todas las columnas numéricas
+c(na_train = sum(is.na(train_fe)), na_test = sum(is.na(test_fe)))
+all(vapply(train_fe, is.numeric, logical(1)))  # debe ser TRUE
+
+# Número de predictores (sin id ni rating)
+ncol(train_fe) - 2
+
+# Rango del objetivo en cada conjunto
+bind_rows(
+  train = summarise(train_fe, minimo = min(rating), maximo = max(rating)),
+  test  = summarise(test_fe,  minimo = min(rating), maximo = max(rating)),
+  .id = "conjunto"
+)
+```
+
+`id` queda fuera de los predictores, igual que en la parte 2:
+
+```{r}
+#| label: p3-datos-modelo
+datos_train <- train_fe |> select(-id)
+datos_test  <- test_fe  |> select(-id)
+
+formula_fe <- rating ~ .
+```
+
+```{r}
+#| label: p3-paquetes
+# Paquetes que usa esta parte
+paquetes <- c("caret", "glmnet", "Matrix")
+
+tibble(paquete   = paquetes,
+       instalado = map_lgl(paquetes, \(p) requireNamespace(p, quietly = TRUE)))
+```
+
+## Preprocesamiento
+
+### Validación cruzada dentro del entrenamiento
+
+Se reconstruyen los 10 pliegues de la parte 2: misma función (`createFolds()`, estratificada por `rating`), misma semilla y mismo orden de filas. Esto es válido porque `train_fe` conserva el orden de `train2` (la parte 2 lo verificó con los `id`).
+
+```{r}
+#| label: p3-folds
+set.seed(123)
+
+folds_index3 <- createFolds(datos_train$rating, k = 10, list = TRUE, returnTrain = TRUE)
+folds_out3   <- lapply(folds_index3, \(i) setdiff(seq_len(nrow(datos_train)), i))
+
+# Tamaño de cada pliegue de validación
+sapply(folds_out3, length)
+```
+
+```{r}
+#| label: p3-ctrl
+# Control de entrenamiento común para todos los modelos de la parte 3
+ctrl3 <- trainControl(
+  method   = "cv",
+  number   = 10,
+  index    = folds_index3,
+  indexOut = folds_out3
+)
+```
+
+```{r}
+#| label: p3-verif-folds
+# Cada fila de train aparece exactamente una vez en un pliegue de validación
+all(sort(unlist(folds_out3)) == seq_len(nrow(datos_train)))
+
+# Rating medio por pliegue de validación (deben ser parecidos)
+sapply(folds_out3, \(i) round(mean(datos_train$rating[i]), 3))
+```
+
+### Línea base y regresión múltiple
+
+Antes de ajustar modelos nuevos se reproducen tres cifras conocidas de la parte 2. Si no coinciden, algo cambió en los datos o en los pliegues y hay que revisarlo antes de seguir.
+
+```{r}
+#| label: p3-linea-base
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+
+# Línea base en validación cruzada: media de los pliegues de entrenamiento
+rmse_base_cv3 <- mean(vapply(seq_along(folds_index3), \(k) {
+  y_in  <- datos_train$rating[folds_index3[[k]]]
+  y_out <- datos_train$rating[folds_out3[[k]]]
+  rmse(y_out, mean(y_in))
+}, numeric(1)))
+
+# Línea base en prueba: media de todo el entrenamiento
+rmse_base3 <- rmse(datos_test$rating, mean(datos_train$rating))
+
+c(base_cv = rmse_base_cv3, base_test = rmse_base3)
+```
+
+```{r}
+#| label: p3-lm
+set.seed(123)
+modelo_lm3 <- train(
+  formula_fe,
+  data      = datos_train,
+  method    = "lm",
+  trControl = ctrl3,
+  metric    = "RMSE"
+)
+
+modelo_lm3$results
+```
+
+```{r}
+#| label: p3-lm-verif
+# Coeficientes estimados y sin estimar (el segundo debe ser 0)
+length(coef(modelo_lm3$finalModel))
+sum(is.na(coef(modelo_lm3$finalModel)))
+```
+
+## Ajuste de hiperparámetros
+
+Los hiperparámetros se eligen con validación cruzada de 10 pliegues **solo dentro de `train`**, con los mismos pliegues (`ctrl3`) para todos los modelos. La métrica es el RMSE de validación cruzada. El conjunto de prueba no interviene.
+
+### Ridge: `lambda`
+
+`glmnet` estandariza internamente cada predictor y devuelve los coeficientes en las unidades originales, así que no se usa `preProcess` en `caret`. La rejilla de `lambda` es logarítmica y amplia, para que el óptimo no quede en un borde.
+
+```{r}
+#| label: p3-ridge-ajuste
+rmse_lm_cv3 <- modelo_lm3$results$RMSE   # referencia: regresión múltiple en validación
+
+lambdas_ridge <- 10^seq(-4, 1, length.out = 60)
+
+set.seed(123)
+modelo_ridge3 <- train(
+  formula_fe,
+  data      = datos_train,
+  method    = "glmnet",
+  trControl = ctrl3,
+  metric    = "RMSE",
+  tuneGrid  = expand.grid(alpha = 0, lambda = lambdas_ridge)
+)
+
+modelo_ridge3$bestTune
+```
+
+```{r}
+#| label: p3-ridge-resultados
+res_ridge <- modelo_ridge3$results |>
+  as_tibble() |>
+  select(lambda, RMSE, RMSESD, Rsquared, MAE)
+
+mejor_i    <- which.min(res_ridge$RMSE)
+lambda_min <- res_ridge$lambda[mejor_i]
+stopifnot(isTRUE(all.equal(lambda_min, modelo_ridge3$bestTune$lambda)))
+
+# Regla de un error estándar (SE = SD / raíz de 10): el lambda más grande con
+# RMSE dentro de un error estándar del mínimo. Es solo una referencia.
+se_min      <- res_ridge$RMSE[mejor_i] + res_ridge$RMSESD[mejor_i] / sqrt(10)
+lambda_1se  <- max(res_ridge$lambda[res_ridge$RMSE <= se_min])
+
+list(
+  lambda_min        = lambda_min,
+  lambda_1se        = lambda_1se,
+  rmse_cv_min       = res_ridge$RMSE[mejor_i],
+  posicion_en_rejilla = paste(mejor_i, "de", nrow(res_ridge)),
+  en_el_borde       = mejor_i %in% c(1, nrow(res_ridge))
+)
+```
+
+```{r}
+#| label: p3-ridge-grafica
+ggplot(res_ridge, aes(log10(lambda), RMSE)) +
+  geom_ribbon(aes(ymin = RMSE - RMSESD / sqrt(10), ymax = RMSE + RMSESD / sqrt(10)),
+              alpha = 0.2) +
+  geom_line() +
+  geom_vline(xintercept = log10(lambda_min), linetype = "dashed") +
+  geom_vline(xintercept = log10(lambda_1se), linetype = "dotted") +
+  geom_hline(yintercept = rmse_base_cv3, color = "grey40") +
+  geom_hline(yintercept = rmse_lm_cv3, color = "firebrick", linetype = "dashed") +
+  labs(title = "Ridge: RMSE de validación cruzada según lambda",
+       subtitle = "Banda: ± un error estándar. Gris: línea base. Rojo: regresión múltiple",
+       x = "log10(lambda)", y = "RMSE de validación cruzada")
+```
+
+```{r}
+#| label: p3-ridge-resumen
+tibble(
+  modelo  = c("Línea base (media)", "Regresión múltiple", "Ridge (lambda_min)"),
+  rmse_cv = c(rmse_base_cv3, rmse_lm_cv3, res_ridge$RMSE[mejor_i])
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2),
+         dif_vs_lm = round(rmse_cv - rmse_lm_cv3, 4),
+         rmse_cv = round(rmse_cv, 4))
+```
+
+```{r}
+#| label: p3-ridge-guardar
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+saveRDS(modelo_ridge3, here("Data", "Processed", "modelo_ridge_p3.rds"))
+```
+
+### Lasso: `lambda` ----------------------------
+
+La rejilla llega hasta 0.1, un valor con el que se espera que el lasso elimine todos los predictores y su RMSE se parezca al de la línea base. Así, la curva muestra los dos extremos: el de la regresión (a la izquierda) y el de la media (a la derecha).
+
+```{r}
+#| label: p3-lasso-ajuste
+lambdas_lasso <- 10^seq(-5, -1, length.out = 60)
+
+set.seed(123)
+modelo_lasso3 <- train(
+  formula_fe,
+  data      = datos_train,
+  method    = "glmnet",
+  trControl = ctrl3,
+  metric    = "RMSE",
+  tuneGrid  = expand.grid(alpha = 1, lambda = lambdas_lasso)
+)
+
+modelo_lasso3$bestTune
+```
+
+```{r}
+#| label: p3-lasso-resultados
+res_lasso <- modelo_lasso3$results |>
+  as_tibble() |>
+  select(lambda, RMSE, RMSESD, Rsquared, MAE)
+
+mejor_i_l    <- which.min(res_lasso$RMSE)
+lambda_min_l <- res_lasso$lambda[mejor_i_l]
+stopifnot(isTRUE(all.equal(lambda_min_l, modelo_lasso3$bestTune$lambda)))
+
+se_min_l     <- res_lasso$RMSE[mejor_i_l] + res_lasso$RMSESD[mejor_i_l] / sqrt(10)
+lambda_1se_l <- max(res_lasso$lambda[res_lasso$RMSE <= se_min_l])
+
+list(
+  lambda_min          = lambda_min_l,
+  lambda_1se          = lambda_1se_l,
+  rmse_cv_min         = res_lasso$RMSE[mejor_i_l],
+  posicion_en_rejilla = paste(mejor_i_l, "de", nrow(res_lasso)),
+  en_el_borde         = mejor_i_l %in% c(1, nrow(res_lasso))
+)
+```
+
+```{r}
+#| label: p3-lasso-grafica
+ggplot(res_lasso, aes(log10(lambda), RMSE)) +
+  geom_ribbon(aes(ymin = RMSE - RMSESD / sqrt(10), ymax = RMSE + RMSESD / sqrt(10)),
+              alpha = 0.2) +
+  geom_line() +
+  geom_vline(xintercept = log10(lambda_min_l), linetype = "dashed") +
+  geom_vline(xintercept = log10(lambda_1se_l), linetype = "dotted") +
+  geom_hline(yintercept = rmse_base_cv3, color = "grey40") +
+  geom_hline(yintercept = rmse_lm_cv3, color = "firebrick", linetype = "dashed") +
+  labs(title = "Lasso: RMSE de validación cruzada según lambda",
+       subtitle = "Banda: ± un error estándar. Gris: línea base. Rojo: regresión múltiple",
+       x = "log10(lambda)", y = "RMSE de validación cruzada")
+```
+
+#### Variables que retiene el lasso
+
+```{r}
+#| label: p3-lasso-grupos
+# Grupos de variables de la parte 2 (sin id, que ya no está en datos_train)
+nombres <- names(datos_train)
+
+grupos_fe <- list(
+  anio        = intersect(c("anio_z", "anio_z2", "anio_faltante"), nombres),
+  sugerencias = intersect(c("sugerencias", "sugerencias_cero"), nombres),
+  plataformas = intersect(c(nombres[str_starts(nombres, "plat_")], "n_plataformas"), nombres),
+  generos     = intersect(c(nombres[str_starts(nombres, "gen_")], "n_generos",
+                            "genero_faltante"), nombres),
+  editores    = intersect(c(nombres[str_starts(nombres, "pub_")], "n_publishers",
+                            "exper_pub", "publisher_faltante"), nombres),
+  desarrolladores = intersect(c(nombres[str_starts(nombres, "dev_")], "n_developers",
+                                "exper_dev", "developer_faltante"), nombres),
+  relacion    = intersect("autopublicado", nombres)
+)
+
+# Todas las columnas predictoras quedaron en algún grupo (debe ser TRUE)
+setequal(unlist(grupos_fe), setdiff(nombres, "rating"))
+```
+
+```{r}
+#| label: p3-lasso-seleccion
+coef_lasso <- function(modelo, lambda) {
+  m <- as.matrix(coef(modelo$finalModel, s = lambda))
+  tibble(variable = rownames(m), coef = m[, 1]) |>
+    filter(variable != "(Intercept)")
+}
+
+sd_x <- vapply(datos_train |> select(-rating), sd, numeric(1))
+
+sel_lasso <- coef_lasso(modelo_lasso3, lambda_min_l) |>
+  mutate(retenida   = coef != 0,
+         coef_std   = coef * sd_x[variable],       # efecto de 1 desviación estándar
+         grupo      = map_chr(variable, \(v) names(grupos_fe)[map_lgl(grupos_fe, \(g) v %in% g)]))
+
+# Cuántas variables quedan con lambda_min y con lambda_1se
+c(retenidas_lambda_min = sum(sel_lasso$retenida),
+  retenidas_lambda_1se = sum(coef_lasso(modelo_lasso3, lambda_1se_l)$coef != 0),
+  total                = nrow(sel_lasso))
+
+# Por grupo de variables
+sel_lasso |>
+  group_by(grupo) |>
+  summarise(variables = n(), retenidas = sum(retenida),
+            pct_retenidas = round(100 * mean(retenida), 1), .groups = "drop") |>
+  arrange(desc(pct_retenidas))
+```
+
+```{r}
+#| label: p3-lasso-top
+# Las 15 variables retenidas con mayor efecto estandarizado
+sel_lasso |>
+  filter(retenida) |>
+  arrange(desc(abs(coef_std))) |>
+  select(variable, grupo, coef, coef_std) |>
+  head(15)
+```
+
+```{r}
+#| label: p3-lasso-camino
+# Número de variables con coeficiente distinto de cero según lambda
+camino <- tibble(lambda = modelo_lasso3$finalModel$lambda,
+                 n_vars = modelo_lasso3$finalModel$df)
+
+ggplot(camino, aes(log10(lambda), n_vars)) +
+  geom_line() +
+  geom_vline(xintercept = log10(lambda_min_l), linetype = "dashed") +
+  labs(title = "Lasso: variables retenidas según lambda",
+       x = "log10(lambda)", y = "Variables con coeficiente distinto de cero")
+```
+
+```{r}
+#| label: p3-lasso-resumen
+tibble(
+  modelo  = c("Línea base (media)", "Regresión múltiple", "Ridge (lambda_min)",
+              "Lasso (lambda_min)"),
+  rmse_cv = c(rmse_base_cv3, rmse_lm_cv3, res_ridge$RMSE[mejor_i],
+              res_lasso$RMSE[mejor_i_l])
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2),
+         dif_vs_lm = round(rmse_cv - rmse_lm_cv3, 4),
+         rmse_cv = round(rmse_cv, 4))
+```
+
+```{r}
+#| label: p3-lasso-guardar
+saveRDS(modelo_lasso3, here("Data", "Processed", "modelo_lasso_p3.rds"))
+```
+
+## GLM
+
+### GLM Gaussiano: enlace identidad y enlace log
+
+La función `cv_glm()` ajusta el GLM en cada pliegue de entrenamiento y predice el pliegue de validación en la escala del rating. Devuelve el RMSE promedio por pliegue (la misma definición que usa `caret`) y las predicciones fuera de pliegue.
+
+```{r}
+#| label: p3-glm-funcion
+cv_glm <- function(familia, resp = identity, inv = identity,
+                   datos = datos_train, fml = formula_fe,
+                   folds_in = folds_index3, folds_out = folds_out3) {
+  oof    <- rep(NA_real_, nrow(datos))
+  rmse_k <- numeric(length(folds_in))
+  conv   <- logical(length(folds_in))
+
+  for (k in seq_along(folds_in)) {
+    tr <- datos[folds_in[[k]], ]
+    va <- datos[folds_out[[k]], ]
+    tr$rating <- resp(tr$rating)           # transformación de la respuesta (si hay)
+
+    m <- glm(fml, data = tr, family = familia,
+             control = glm.control(maxit = 100))
+    conv[k] <- m$converged
+
+    p <- inv(predict(m, newdata = va, type = "response"))
+    oof[folds_out[[k]]] <- p
+    rmse_k[k] <- rmse(datos$rating[folds_out[[k]]], p)
+  }
+
+  list(rmse_cv = mean(rmse_k), rmse_sd = sd(rmse_k), rmse_pliegue = rmse_k,
+       rmse_oof = rmse(datos$rating, oof), oof = oof, convergio = all(conv))
+}
+```
+
+#### Verificación: el GLM Gaussiano con identidad es la regresión múltiple
+
+```{r}
+#| label: p3-glm-identidad
+res_glm_id <- cv_glm(gaussian(link = "identity"))
+
+c(glm_gaussiano_identidad = res_glm_id$rmse_cv, regresion_caret = rmse_lm_cv3)
+isTRUE(all.equal(res_glm_id$rmse_cv, rmse_lm_cv3))   # debe ser TRUE
+res_glm_id$convergio
+```
+
+#### Enlace log
+
+```{r}
+#| label: p3-glm-log
+res_glm_log <- cv_glm(gaussian(link = "log"))
+
+c(rmse_cv = res_glm_log$rmse_cv, rmse_oof = res_glm_log$rmse_oof)
+res_glm_log$convergio    # debe ser TRUE
+```
+
+```{r}
+#| label: p3-glm-ajuste-completo
+# Ajuste con todo el entrenamiento, para coeficientes y comparación de modelos
+modelo_glm_id3  <- glm(formula_fe, data = datos_train,
+                       family = gaussian(link = "identity"))
+modelo_glm_log3 <- glm(formula_fe, data = datos_train,
+                       family = gaussian(link = "log"),
+                       control = glm.control(maxit = 100))
+
+c(convergio_id = modelo_glm_id3$converged, convergio_log = modelo_glm_log3$converged)
+
+# Misma familia y misma respuesta: los AIC son comparables entre enlaces
+AIC(modelo_glm_id3, modelo_glm_log3)
+```
+
+```{r}
+#| label: p3-glm-comparacion-enlaces
+# ¿Cambia el enlace lo que predice el modelo?
+c(correlacion_oof    = cor(res_glm_id$oof, res_glm_log$oof),
+  sd_diferencia_oof  = sd(res_glm_id$oof - res_glm_log$oof),
+  sd_prediccion_id   = sd(res_glm_id$oof))
+```
+
+```{r}
+#| label: p3-glm-log-coef
+# Efectos del modelo log: exp(coeficiente) - 1 es el cambio porcentual del rating esperado
+coef_log <- summary(modelo_glm_log3)$coefficients |>
+  as.data.frame() |>
+  rownames_to_column("variable") |>
+  as_tibble() |>
+  filter(variable != "(Intercept)") |>
+  mutate(cambio_pct = round(100 * (exp(Estimate) - 1), 2)) |>
+  arrange(desc(abs(`t value`))) |>
+  select(variable, coef = Estimate, t = `t value`, cambio_pct)
+
+head(coef_log, 10)
+```
+
+```{r}
+#| label: p3-glm-resumen
+tibble(
+  modelo  = c("Línea base (media)", "Regresión múltiple", "Ridge (lambda_min)",
+              "Lasso (lambda_min)", "GLM Gaussiano, enlace log"),
+  rmse_cv = c(rmse_base_cv3, rmse_lm_cv3, res_ridge$RMSE[mejor_i],
+              res_lasso$RMSE[mejor_i_l], res_glm_log$rmse_cv)
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2),
+         dif_vs_lm = round(rmse_cv - rmse_lm_cv3, 4),
+         rmse_cv = round(rmse_cv, 4))
+```
+
+```{r}
+#| label: p3-glm-guardar
+saveRDS(list(glm_id = res_glm_id, glm_log = res_glm_log),
+        here("Data", "Processed", "cv_glm_gaussiano_p3.rds"))
+```
+
+### GLM Gamma: enlace log
+
+```{r}
+#| label: p3-glm-gamma
+res_glm_gamma <- cv_glm(Gamma(link = "log"))
+
+c(rmse_cv = res_glm_gamma$rmse_cv, rmse_oof = res_glm_gamma$rmse_oof)
+res_glm_gamma$convergio    # debe ser TRUE
+```
+
+```{r}
+#| label: p3-glm-gamma-completo
+modelo_glm_gamma3 <- glm(formula_fe, data = datos_train,
+                         family = Gamma(link = "log"),
+                         control = glm.control(maxit = 100))
+
+modelo_glm_gamma3$converged
+
+# Parámetro de dispersión: aproximadamente el coeficiente de variación al cuadrado
+summary(modelo_glm_gamma3)$dispersion
+
+# Los tres modelos usan la misma respuesta, así que sus AIC son comparables
+# (con el cuidado habitual al comparar familias distintas)
+AIC(modelo_glm_id3, modelo_glm_log3, modelo_glm_gamma3)
+```
+
+```{r}
+#| label: p3-glm-gamma-vs-gauss
+# ¿Cambia la familia lo que predice el modelo?
+c(rmse_dif_vs_gauss_log = res_glm_gamma$rmse_cv - res_glm_log$rmse_cv,
+  correlacion_oof       = cor(res_glm_log$oof, res_glm_gamma$oof),
+  sd_diferencia_oof     = sd(res_glm_log$oof - res_glm_gamma$oof))
+```
+
+#### Estructura de la varianza
+
+Si la varianza fuera constante (Gaussiano), la desviación de los residuos sería igual en todos los deciles de la predicción. Si el coeficiente de variación fuera constante (Gamma), lo que sería igual es la razón desviación/media.
+
+```{r}
+#| label: p3-glm-varianza
+diag_var <- tibble(obs = datos_train$rating, pred = res_glm_log$oof) |>
+  mutate(decil = ntile(pred, 10)) |>
+  group_by(decil) |>
+  summarise(pred_media = mean(pred),
+            sd_resid   = sd(obs - pred),
+            cv_resid   = sd(obs - pred) / mean(pred),
+            .groups = "drop")
+
+diag_var
+
+# Cuánto varía cada medida entre deciles (1 = perfectamente constante)
+c(razon_max_min_sd = max(diag_var$sd_resid) / min(diag_var$sd_resid),
+  razon_max_min_cv = max(diag_var$cv_resid) / min(diag_var$cv_resid))
+```
+
+#### Resumen de validación cruzada
+
+```{r}
+#| label: p3-resumen-cv
+resumen_cv3 <- tibble(
+  modelo  = c("Línea base (media)", "Regresión múltiple", "Ridge (lambda_min)",
+              "Lasso (lambda_min)", "GLM Gaussiano, enlace log", "GLM Gamma, enlace log"),
+  rmse_cv = c(rmse_base_cv3, rmse_lm_cv3, res_ridge$RMSE[mejor_i],
+              res_lasso$RMSE[mejor_i_l], res_glm_log$rmse_cv, res_glm_gamma$rmse_cv),
+  rmse_sd = c(NA_real_, modelo_lm3$results$RMSESD, res_ridge$RMSESD[mejor_i],
+              res_lasso$RMSESD[mejor_i_l], res_glm_log$rmse_sd, res_glm_gamma$rmse_sd)
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2),
+         dif_vs_lm = round(rmse_cv - rmse_lm_cv3, 4),
+         rmse_cv = round(rmse_cv, 4),
+         rmse_sd = round(rmse_sd, 4))
+
+resumen_cv3
+```
+
+```{r}
+#| label: p3-glm-gamma-guardar
+saveRDS(res_glm_gamma, here("Data", "Processed", "cv_glm_gamma_p3.rds"))
+```
+
+### GLM fraccional: logit sobre el rating reescalado
+
+Se transforma la respuesta a la proporción (rating − 1)/4. La función `cv_glm()` ya admite transformar la respuesta y devolver las predicciones a la escala del rating, así que el RMSE sigue siendo comparable con los demás modelos.
+
+```{r}
+#| label: p3-glm-frac
+a_prop   <- function(x) (x - 1) / 4
+a_rating <- function(p) 1 + 4 * p
+
+range(a_prop(datos_train$rating))   # dentro de (0, 1)
+
+res_glm_frac <- cv_glm(quasibinomial(link = "logit"),
+                       resp = a_prop, inv = a_rating)
+
+c(rmse_cv = res_glm_frac$rmse_cv, rmse_oof = res_glm_frac$rmse_oof)
+res_glm_frac$convergio    # debe ser TRUE
+```
+
+```{r}
+#| label: p3-glm-frac-completo
+datos_train_frac <- datos_train |> mutate(rating = a_prop(rating))
+
+modelo_glm_frac3 <- glm(formula_fe, data = datos_train_frac,
+                        family = quasibinomial(link = "logit"),
+                        control = glm.control(maxit = 100))
+
+modelo_glm_frac3$converged
+summary(modelo_glm_frac3)$dispersion
+
+# ¿Cuánto se curva la media en el rango de los datos?
+eta <- modelo_glm_frac3$linear.predictors
+mu  <- modelo_glm_frac3$fitted.values
+
+c(eta_min = min(eta), eta_max = max(eta), cor_eta_mu = cor(eta, mu))
+```
+
+```{r}
+#| label: p3-glm-frac-vs-gauss
+# ¿Cambia el enlace logit lo que predice el modelo?
+c(rmse_dif_vs_gauss_log = res_glm_frac$rmse_cv - res_glm_log$rmse_cv,
+  correlacion_oof       = cor(res_glm_log$oof, res_glm_frac$oof),
+  sd_diferencia_oof     = sd(res_glm_log$oof - res_glm_frac$oof))
+```
+
+```{r}
+#| label: p3-glm-frac-coef
+# Efecto en puntos de rating: coeficiente (escala logit) x 4 x mu(1 - mu) promedio
+factor_puntos <- 4 * mean(mu * (1 - mu))
+
+coef_frac <- summary(modelo_glm_frac3)$coefficients |>
+  as.data.frame() |>
+  rownames_to_column("variable") |>
+  as_tibble() |>
+  filter(variable != "(Intercept)") |>
+  mutate(efecto_puntos = round(Estimate * factor_puntos, 4)) |>
+  arrange(desc(abs(`t value`))) |>
+  select(variable, coef_logit = Estimate, t = `t value`, efecto_puntos)
+
+factor_puntos
+head(coef_frac, 10)
+```
+
+```{r}
+#| label: p3-resumen-cv-7
+resumen_cv3 <- tibble(
+  modelo  = c("Línea base (media)", "Regresión múltiple", "Ridge (lambda_min)",
+              "Lasso (lambda_min)", "GLM Gaussiano, enlace log", "GLM Gamma, enlace log",
+              "GLM fraccional (logit)"),
+  rmse_cv = c(rmse_base_cv3, rmse_lm_cv3, res_ridge$RMSE[mejor_i],
+              res_lasso$RMSE[mejor_i_l], res_glm_log$rmse_cv, res_glm_gamma$rmse_cv,
+              res_glm_frac$rmse_cv),
+  rmse_sd = c(NA_real_, modelo_lm3$results$RMSESD, res_ridge$RMSESD[mejor_i],
+              res_lasso$RMSESD[mejor_i_l], res_glm_log$rmse_sd, res_glm_gamma$rmse_sd,
+              res_glm_frac$rmse_sd)
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2),
+         dif_vs_lm = round(rmse_cv - rmse_lm_cv3, 4),
+         rmse_cv = round(rmse_cv, 4),
+         rmse_sd = round(rmse_sd, 4))
+
+resumen_cv3
+```
+
+```{r}
+#| label: p3-glm-frac-guardar
+saveRDS(res_glm_frac, here("Data", "Processed", "cv_glm_frac_p3.rds"))
+```
+
+## Resumen de la validación cruzada
+
+### Diferencias pareadas por pliegue
+
+Todos los modelos usan los mismos 10 pliegues, por lo que se puede calcular, pliegue por pliegue, la diferencia de RMSE entre dos modelos.
+
+```{r}
+#| label: p3-pliegues
+pl <- function(m) m$resample |> arrange(Resample) |> pull(RMSE)
+
+pl_df <- tibble(
+  pliegue = sort(names(folds_index3)),
+  `Regresión múltiple` = pl(modelo_lm3),
+  `Ridge`              = pl(modelo_ridge3),
+  `Lasso`              = pl(modelo_lasso3),
+  `GLM Gaussiano log`  = res_glm_log$rmse_pliegue,
+  `GLM Gamma log`      = res_glm_gamma$rmse_pliegue,
+  `GLM fraccional`     = res_glm_frac$rmse_pliegue
+)
+
+# Verificación: el promedio por pliegue reproduce el RMSE de validación de cada modelo
+stopifnot(isTRUE(all.equal(mean(pl_df$Ridge), res_ridge$RMSE[mejor_i])),
+          isTRUE(all.equal(mean(pl_df$Lasso), res_lasso$RMSE[mejor_i_l])),
+          isTRUE(all.equal(mean(pl_df$`Regresión múltiple`), rmse_lm_cv3)))
+
+pl_df |> mutate(across(-pliegue, \(x) round(x, 4)))
+```
+
+```{r}
+#| label: p3-dif-pareadas
+dif_vs <- function(ref) {
+  map_dfr(setdiff(names(pl_df)[-1], ref), \(m) {
+    d  <- pl_df[[m]] - pl_df[[ref]]
+    tt <- t.test(d)
+    tibble(modelo = m, dif_media = mean(d),
+           ic_inf = tt$conf.int[1], ic_sup = tt$conf.int[2],
+           pliegues_mejores = sum(d < 0))
+  }) |>
+    mutate(across(c(dif_media, ic_inf, ic_sup), \(x) round(x, 4)))
+}
+
+# Diferencias respecto a la regresión múltiple (negativo = menor error que ella)
+dif_vs("Regresión múltiple")
+
+# Diferencias respecto al ridge, que tuvo el menor RMSE de validación
+dif_vs("Ridge")
+```
+
+Los intervalos son algo optimistas, porque los pliegues comparten datos de entrenamiento. Sirven para ordenar la evidencia, no como una prueba formal.
+
+### Tabla resumen con las referencias de la parte 2
+
+Los RMSE de la parte 2 son los fuera de pliegue de su reporte (3 decimales), que prácticamente coinciden con los de su validación cruzada: regresión 0.326, kNN 0.324, árbol 0.327 y SVM 0.318. (Una versión anterior de las conclusiones de la parte 2 tenía intercambiados los valores de la regresión y el kNN; ya está corregida.)
+
+```{r}
+#| label: p3-resumen-final
+ref_p2 <- tribble(
+  ~modelo,                     ~rmse_cv,
+  "Parte 2: Regresión múltiple", 0.326,
+  "Parte 2: kNN",                0.324,
+  "Parte 2: Árbol",              0.327,
+  "Parte 2: SVM",                0.318
+) |>
+  mutate(rmse_sd = NA_real_)
+
+tabla_cv_final <- bind_rows(
+  resumen_cv3 |> filter(modelo != "Línea base (media)") |>
+    mutate(modelo = paste("Parte 3:", modelo)),
+  ref_p2
+) |>
+  mutate(se = rmse_sd / sqrt(10),
+         mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv3), 2)) |>
+  arrange(rmse_cv) |>
+  select(modelo, rmse_cv, se, mejora_vs_base_pct)
+
+tabla_cv_final
+```
+
+```{r}
+#| label: p3-grafica-cv
+tabla_cv_final |>
+  mutate(modelo = fct_reorder(modelo, rmse_cv, .desc = TRUE),
+         parte  = if_else(str_starts(modelo, "Parte 2"), "Parte 2", "Parte 3")) |>
+  ggplot(aes(rmse_cv, modelo, color = parte)) +
+  geom_pointrange(aes(xmin = rmse_cv - se, xmax = rmse_cv + se)) +
+  geom_vline(xintercept = rmse_base_cv3, linetype = "dashed") +
+  labs(title = "RMSE de validación cruzada: partes 2 y 3",
+       subtitle = "Barras: ± un error estándar (solo parte 3). Punteada: línea base",
+       x = "RMSE de validación cruzada", y = NULL, color = NULL)
+```
+
+### Modelo de referencia de la parte 3 y expectativas para el test
+
+Se fijan **ahora**, solo con la validación cruzada y antes de abrir el conjunto de prueba:
+
+- **Modelo de la parte 3:** el ridge, por tener el menor RMSE de validación (0.3247). Su ventaja sobre la regresión es de 0.0012, menor que un error estándar (≈ 0.002), por lo que no se presenta como una diferencia real, sino como la elección que corresponde a la regla de menor error.
+- **Se evalúan en test los seis modelos de la parte 3.** Son pocos, baratos y casi idénticos, y ninguno se descarta con información del test.
+- **Expectativas:**
+  - Los seis quedarán entre 0.327 y 0.330 de RMSE en prueba (en la parte 2, la regresión rindió 0.328).
+  - Ninguno alcanzará al SVM de la parte 2 (0.319).
+  - Las diferencias entre ellos serán de milésimas, con intervalos que incluyen 0.
+  - Seguirán sin detectar los extremos de rating y con sesgo de ±0.3 en ellos.
+
+```{r}
+#| label: p3-guardar-hp
+hiperparametros_p3 <- list(
+  ridge_lambda = lambda_min,
+  lasso_lambda = lambda_min_l,
+  glm_familias = c("gaussian(identity)", "gaussian(log)", "Gamma(log)",
+                   "quasibinomial(logit) sobre (rating - 1)/4")
+)
+
+saveRDS(hiperparametros_p3, here("Data", "Processed", "hiperparametros_p3.rds"))
+write_csv(tabla_cv_final, here("Data", "Processed", "resumen_cv_p3.csv"))
+hiperparametros_p3
+```
+
+## Prueba de los modelos con el conjunto de test
+
+Los modelos de la parte 3 ya están ajustados solo con `train`; aquí solo predicen. No se reajusta ningún modelo ni se elige ningún hiperparámetro con el conjunto de prueba.
+
+### Predicciones
+
+```{r}
+#| label: p3-test-pred
+pred_p3 <- tibble(
+  id             = test_fe$id,
+  rating         = datos_test$rating,
+  pred_lm        = as.numeric(predict(modelo_lm3,    newdata = datos_test)),
+  pred_ridge     = as.numeric(predict(modelo_ridge3, newdata = datos_test)),
+  pred_lasso     = as.numeric(predict(modelo_lasso3, newdata = datos_test)),
+  pred_glm_log   = as.numeric(predict(modelo_glm_log3,   newdata = datos_test, type = "response")),
+  pred_glm_gamma = as.numeric(predict(modelo_glm_gamma3, newdata = datos_test, type = "response")),
+  pred_glm_frac  = a_rating(as.numeric(predict(modelo_glm_frac3, newdata = datos_test,
+                                               type = "response")))
+)
+
+c(filas = nrow(pred_p3), na = sum(is.na(pred_p3)))
+summary(select(pred_p3, starts_with("pred_")))
+```
+
+```{r}
+#| label: p3-test-verif
+# Predicciones de la parte 2 (mismos juegos de test)
+p2 <- read_csv(here("Data", "Processed", "gaming_2025_pred_test.csv"), show_col_types = FALSE)
+
+stopifnot(identical(p2$id, pred_p3$id),
+          isTRUE(all.equal(p2$rating, pred_p3$rating)))
+
+# La regresión múltiple de la parte 3 es la misma de la parte 2: deben coincidir
+max(abs(p2$pred_lm - pred_p3$pred_lm))      # debe ser prácticamente 0
+
+# Línea base de test (media de train): debe dar 0.3439
+rmse_base3
+```
+
+### Métricas de regresión
+
+El R² fuera de muestra es 1 − (RMSE / RMSE de la línea base)², igual que en la parte 2.
+
+```{r}
+#| label: p3-test-matrices
+obs  <- pred_p3$rating
+n_te <- length(obs)
+
+pred_mat <- cbind(
+  base      = rep(mean(datos_train$rating), n_te),
+  lm        = pred_p3$pred_lm,
+  ridge     = pred_p3$pred_ridge,
+  lasso     = pred_p3$pred_lasso,
+  glm_log   = pred_p3$pred_glm_log,
+  glm_gamma = pred_p3$pred_glm_gamma,
+  glm_frac  = pred_p3$pred_glm_frac,
+  knn       = p2$pred_knn,       # parte 2
+  arbol     = p2$pred_arbol,     # parte 2
+  svm       = p2$pred_svm        # parte 2
+)
+err_mat <- pred_mat - obs        # error = predicho - observado
+
+etiq <- c(base = "Línea base", lm = "Regresión múltiple", ridge = "Ridge",
+          lasso = "Lasso", glm_log = "GLM Gaussiano (log)", glm_gamma = "GLM Gamma (log)",
+          glm_frac = "GLM fraccional", knn = "kNN (parte 2)",
+          arbol = "Árbol (parte 2)", svm = "SVM (parte 2)")
+
+rmse_base_t <- sqrt(mean(err_mat[, "base"]^2))
+stopifnot(abs(rmse_base_t - rmse_base3) < 1e-8)
+
+tabla_test3 <- tibble(modelo = colnames(pred_mat)) |>
+  mutate(
+    RMSE     = map_dbl(modelo, \(m) sqrt(mean(err_mat[, m]^2))),
+    MAE      = map_dbl(modelo, \(m) mean(abs(err_mat[, m]))),
+    R2_oos   = 1 - (RMSE / rmse_base_t)^2,
+    spearman = map_dbl(modelo, \(m) if (m == "base") NA_real_
+                       else cor(obs, pred_mat[, m], method = "spearman")),
+    sesgo    = map_dbl(modelo, \(m) mean(err_mat[, m])),
+    mejora_vs_base_pct = 100 * (1 - RMSE / rmse_base_t)
+  )
+```
+
+### Intervalos con bootstrap pareado
+
+Se repite el procedimiento de la parte 2 (misma semilla, mismo tamaño y mismo número de remuestreos), de modo que los remuestreos son los mismos y las diferencias con los modelos de la parte 2 son pareadas.
+
+```{r}
+#| label: p3-test-bootstrap
+set.seed(123)
+B <- 2000
+idx_b <- matrix(sample.int(n_te, n_te * B, replace = TRUE), nrow = n_te)   # n_te x B
+
+rmse_boot <- sapply(colnames(err_mat), \(m) {
+  e2 <- err_mat[, m]^2
+  sqrt(colMeans(matrix(e2[idx_b], nrow = n_te)))
+})                                                                          # B x 10
+
+ic_rmse <- tibble(modelo = colnames(rmse_boot),
+                  ic_inf = apply(rmse_boot, 2, quantile, probs = 0.025),
+                  ic_sup = apply(rmse_boot, 2, quantile, probs = 0.975))
+
+tabla_test3_ic <- left_join(tabla_test3, ic_rmse, by = "modelo")
+
+# Verificación contra la parte 2: SVM 0.310-0.329 y línea base 0.335-0.353
+tabla_test3_ic |> filter(modelo %in% c("base", "svm")) |>
+  select(modelo, RMSE, ic_inf, ic_sup)
+```
+
+```{r}
+#| label: p3-test-resultados
+tabla_test3_ic |>
+  mutate(modelo = etiq[modelo]) |>
+  select(modelo, RMSE, ic_inf, ic_sup, MAE, R2_oos, spearman, sesgo, mejora_vs_base_pct) |>
+  mutate(across(where(is.numeric), \(x) round(x, 4)))
+```
+
+```{r}
+#| label: p3-test-mejora
+# Mejora frente a la línea base, con su intervalo
+modelos_p3 <- setdiff(colnames(pred_mat), "base")
+mejora_boot <- 1 - rmse_boot[, modelos_p3] / rmse_boot[, "base"]
+
+tibble(
+  modelo     = etiq[modelos_p3],
+  mejora_pct = 100 * (1 - tabla_test3$RMSE[match(modelos_p3, tabla_test3$modelo)] / rmse_base_t),
+  ic_inf     = 100 * apply(mejora_boot, 2, quantile, probs = 0.025),
+  ic_sup     = 100 * apply(mejora_boot, 2, quantile, probs = 0.975),
+  prob_mejora = apply(mejora_boot, 2, \(x) mean(x > 0))
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+```
+
+### Diferencias pareadas entre modelos
+
+Diferencia = RMSE de A menos RMSE de B. Un valor negativo significa que A tiene menor error. Se comparan los modelos de la parte 3 contra la regresión múltiple (la referencia que ya tenía la parte 2), el ridge (el modelo elegido en validación) contra los tres modelos restantes de la parte 2, y el ridge contra el lasso.
+
+```{r}
+#| label: p3-test-pares
+pares <- list(
+  c("ridge", "lm"), c("lasso", "lm"), c("glm_log", "lm"),
+  c("glm_gamma", "lm"), c("glm_frac", "lm"),
+  c("ridge", "lasso"),
+  c("ridge", "knn"), c("ridge", "arbol"), c("ridge", "svm")
+)
+
+comparacion_p3 <- map_dfr(pares, \(p) {
+  d <- rmse_boot[, p[1]] - rmse_boot[, p[2]]
+  tibble(A = unname(etiq[p[1]]), B = unname(etiq[p[2]]),
+         dif_RMSE = tabla_test3$RMSE[tabla_test3$modelo == p[1]] -
+                    tabla_test3$RMSE[tabla_test3$modelo == p[2]],
+         ic_inf = quantile(d, 0.025), ic_sup = quantile(d, 0.975),
+         prob_A_mejor = mean(d < 0),
+         ic_excluye_0 = quantile(d, 0.025) > 0 | quantile(d, 0.975) < 0)
+})
+
+comparacion_p3 |> mutate(across(where(is.numeric), \(x) round(x, 4)))
+```
+
+### Clasificación en tres clases (terciles)
+
+Solo descriptiva, con los cortes calculados con `train` (alrededor de 3.80 y 4.09).
+
+```{r}
+#| label: p3-test-terciles
+cortes <- quantile(datos_train$rating, probs = c(1/3, 2/3))
+cortes
+
+a_clase   <- \(x) cut(x, breaks = c(-Inf, cortes, Inf), labels = c("Bajo", "Medio", "Alto"))
+clase_obs <- a_clase(obs)
+
+# Tasa de no información: exactitud de predecir siempre la clase más frecuente
+nir <- max(prop.table(table(clase_obs)))
+
+tabla_clas3 <- map_dfr(modelos_p3, \(m) {
+  clase_pred <- a_clase(pred_mat[, m])
+  cm <- confusionMatrix(clase_pred, clase_obs)
+  tibble(modelo     = unname(etiq[m]),
+         exactitud  = unname(cm$overall["Accuracy"]),
+         kappa      = unname(cm$overall["Kappa"]),
+         sens_bajo  = unname(cm$byClass["Class: Bajo",  "Sensitivity"]),
+         sens_medio = unname(cm$byClass["Class: Medio", "Sensitivity"]),
+         sens_alto  = unname(cm$byClass["Class: Alto",  "Sensitivity"]),
+         pct_medio  = mean(clase_pred == "Medio"))
+})
+
+nir
+tabla_clas3 |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+```
+
+### Gráfica
+
+```{r}
+#| label: p3-test-grafica
+tabla_test3_ic |>
+  mutate(parte = case_when(modelo == "base" ~ "Línea base",
+                           str_detect(etiq[modelo], "parte 2") ~ "Parte 2",
+                           TRUE ~ "Parte 3"),
+         modelo = factor(etiq[modelo], levels = rev(unname(etiq)))) |>
+  ggplot(aes(RMSE, modelo, color = parte)) +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup)) +
+  geom_vline(xintercept = rmse_base3, linetype = "dashed") +
+  labs(title = "RMSE en test con intervalo de 95 % (bootstrap)",
+       subtitle = "Punteada: línea base",
+       x = "RMSE en test", y = NULL, color = NULL)
+```
+
+```{r}
+#| label: p3-test-guardar
+write_csv(pred_p3, here("Data", "Processed", "gaming_2025_pred_test_p3.csv"))
+write_csv(tabla_test3_ic, here("Data", "Processed", "resultados_test_p3.csv"))
+```
+
+## Discusión de los resultados de test
+
+Las cifras de esta sección se calculan en línea a partir de las tablas anteriores.
+
+```{r}
+#| label: p3-aux-texto
+f3 <- \(x) formatC(x, format = "f", digits = 3)
+f4 <- \(x) formatC(x, format = "f", digits = 4)
+pct <- \(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+tt  <- \(m, col) tabla_test3_ic[[col]][tabla_test3_ic$modelo == m]
+cp  <- \(a, b, col) comparacion_p3[[col]][comparacion_p3$A == etiq[[a]] & comparacion_p3$B == etiq[[b]]]
+cl3 <- \(m, col) tabla_clas3[[col]][tabla_clas3$modelo == etiq[[m]]]
+ic_txt <- \(a, b) sprintf("[%s, %s]", f4(cp(a, b, "ic_inf")), f4(cp(a, b, "ic_sup")))
+lineales <- c("lm", "ridge", "lasso", "glm_log", "glm_gamma", "glm_frac")
+rmse_lin <- sapply(lineales, \(m) tt(m, "RMSE"))
+mejora_lin <- 100 * (1 - rmse_lin / rmse_base3)
+```
+
+### Expectativas frente a resultados
+
+| Expectativa fijada antes del test | Resultado |
+|------------------------------------|------------------------------------|
+| Los seis modelos quedarán entre 0.327 y 0.330 de RMSE | Quedaron entre `r f4(min(rmse_lin))` y `r f4(max(rmse_lin))` |
+| Ninguno alcanzará al SVM de la parte 2 (0.319) | Se cumple: el ridge queda `r f4(cp("ridge", "svm", "dif_RMSE"))` por encima, con intervalo `r ic_txt("ridge", "svm")` |
+| Las diferencias entre ellos serán de milésimas, con intervalos que incluyen 0 | Se cumple en lo práctico: ninguna diferencia frente a la regresión supera `r f4(max(abs(rmse_lin - tt("lm", "RMSE"))))`. El GLM Gaussiano con enlace log tiene un intervalo que excluye 0, pero la diferencia es de `r f4(cp("glm_log", "lm", "dif_RMSE"))`, irrelevante |
+| Seguirán sin detectar los extremos de rating | Se cumple: la sensibilidad en la clase Alto va de `r f3(min(sapply(lineales, \(m) cl3(m, "sens_alto"))))` a `r f3(max(sapply(lineales, \(m) cl3(m, "sens_alto"))))` |
+
+### Lectura de los resultados
+
+- **Regularizar no mejora en test.** El ridge obtiene `r f4(tt("ridge", "RMSE"))` frente a `r f4(tt("lm", "RMSE"))` de la regresión múltiple: una diferencia de `r f4(cp("ridge", "lm", "dif_RMSE"))` con intervalo `r ic_txt("ridge", "lm")`, que incluye 0. Es lo mismo que mostró la validación cruzada (una ventaja de 0.0012, menor que un error estándar). El lasso tampoco se distingue de la regresión (`r f4(cp("lasso", "lm", "dif_RMSE"))`, intervalo `r ic_txt("lasso", "lm")`), ni del ridge.
+- **La familia y el enlace del GLM no cambian las predicciones.** Los tres GLM quedan a no más de `r f4(max(abs(rmse_lin[c("glm_log", "glm_gamma", "glm_frac")] - tt("lm", "RMSE"))))` de la regresión múltiple. Como se vio al estudiar la curvatura, en el rango estrecho en que caen las predicciones (alrededor de 3.5 a 4.6) los enlaces log y logit son casi lineales, así que el GLM termina siendo prácticamente la misma recta.
+- **Frente a la parte 2.** El ridge empata con el kNN (`r f4(cp("ridge", "knn", "dif_RMSE"))`, intervalo `r ic_txt("ridge", "knn")`), supera al árbol (`r f4(cp("ridge", "arbol", "dif_RMSE"))`, intervalo `r ic_txt("ridge", "arbol")`) y pierde frente al SVM (`r f4(cp("ridge", "svm", "dif_RMSE"))`, intervalo `r ic_txt("ridge", "svm")`).
+- **La penalización tiene un costo en clasificación.** El ridge y el lasso contraen más las predicciones que la regresión múltiple: mandan a la clase Medio al `r pct(cl3("ridge", "pct_medio"))` y al `r pct(cl3("lasso", "pct_medio"))` de los juegos, frente al `r pct(cl3("lm", "pct_medio"))` de la regresión. Por eso su exactitud por terciles (`r f3(cl3("ridge", "exactitud"))` y `r f3(cl3("lasso", "exactitud"))`) y su kappa (`r f3(cl3("ridge", "kappa"))` y `r f3(cl3("lasso", "kappa"))`) son menores que los de la regresión (`r f3(cl3("lm", "exactitud"))` y `r f3(cl3("lm", "kappa"))`), aunque su RMSE sea prácticamente igual. Encoger los coeficientes reduce un poco el error cuadrático, pero acerca todavía más las predicciones a la media.
+- **Ordenan igual.** La correlación de Spearman es de `r f3(min(sapply(lineales, \(m) tt(m, "spearman"))))` a `r f3(max(sapply(lineales, \(m) tt(m, "spearman"))))` en los seis modelos lineales, frente a `r f3(tt("svm", "spearman"))` del SVM: todos ordenan los juegos casi igual entre sí, y peor que el SVM.
+
+## Conclusiones
+
+1. **Con las variables de la parte 2, la forma del modelo lineal no es el cuello de botella.** Los seis modelos de esta parte quedan entre `r f4(min(rmse_lin))` y `r f4(max(rmse_lin))` de RMSE en test (una mejora de `r formatC(min(mejora_lin), format = "f", digits = 1)` % a `r formatC(max(mejora_lin), format = "f", digits = 1)` % sobre la línea base) y sus diferencias no se distinguen del ruido.
+2. **El ridge, elegido en validación, es el mejor de la parte 3 por un margen mínimo.** Empata con la regresión múltiple y con el kNN de la parte 2, supera al árbol y no alcanza al SVM de la parte 2, que sigue siendo el mejor modelo del proyecto hasta esta parte (`r f4(tt("svm", "RMSE"))`).
+3. **La regularización casi no ayuda porque la regresión múltiple apenas sobreajusta.** Con unos 7,000 juegos y 136 predictores, en la parte 2 la regresión tenía un RMSE de 0.319 en el ajuste y de 0.326 fuera de pliegue: hay poca varianza que reducir. El lasso confirma que muchas variables aportan poco, pero quitarlas tampoco mejora la predicción.
+4. **La familia y el enlace del GLM no importan en este problema.** El rating se mueve en un rango estrecho, donde cualquier enlace razonable es casi lineal.
+5. **Si interesa clasificar en terciles, la regresión múltiple es preferible al ridge y al lasso.** Ambos contraen más las predicciones y mandan más juegos a la clase Medio.
+6. **Para mejorar hay que cambiar la información o la forma del modelo, no la penalización.** Las vías que quedan son representar mejor la larga cola de editores y desarrolladores, aprovechar el texto de las descripciones y usar modelos que capten interacciones (ensambles de árboles). Esas tres vías se exploran en la parte 4 (`V4.qmd`).

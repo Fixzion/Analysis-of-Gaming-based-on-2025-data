@@ -1,0 +1,2598 @@
+---
+title: "Analysis-of-Gaming-based-on-2025-data"
+author: "Oscar Romero Mendoza"
+format:
+  html:
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+# Librerias
+
+```{r}
+library(rpart)
+library(tidyverse)
+library(ggplot2)
+library(funModeling)
+library(janitor)
+library(here)
+library(caret)
+library(rpart)
+library(rpart.plot)
+library(e1071)
+```
+
+## ETL
+
+El ETL de esta versión parte de `gaming_2025_limpio.csv`, que es `df2` de la parte 1 (duplicados eliminados, sin pre-lanzamientos ni juegos sin plataforma, 8,963 filas). A diferencia de la parte 1, **no se convierte nada a factor ni se imputa**: las columnas `platforms`, `developers`, `genres` y `publishers` se conservan como texto con sus valores múltiples, porque la ingeniería de características necesita separarlos. Todo lo que aprende de los datos (imputación, agrupación de niveles raros, escalado, codificaciones) se calcula después del split, solo con `train`.
+
+### Extracción
+
+```{r}
+#| label: p2-carga
+ruta_limpio <- here("Data", "Processed", "gaming_2025_limpio.csv")
+
+raw2 <- read_csv(
+  ruta_limpio,
+  col_types = cols(
+    id                = col_double(),
+    name              = col_character(),
+    released          = col_character(),
+    updated           = col_datetime(),
+    rating            = col_double(),
+    suggestions_count = col_double(),
+    platforms         = col_character(),
+    developers        = col_character(),
+    genres            = col_character(),
+    publishers        = col_character(),
+    image             = col_character(),
+    description       = col_character(),
+    fecha             = col_date(),
+    anio              = col_double()
+  )
+)
+
+dim(raw2)
+```
+
+Verificación contra lo que documentó la parte 1 (8,963 filas, 14 columnas; NA en `anio` 155, `developers` 272, `genres` 366, `publishers` 498 y ninguno en `platforms`):
+
+```{r}
+#| label: p2-verif-carga
+stopifnot(nrow(raw2) == 8963, ncol(raw2) == 14)
+
+# id único: una fila por juego
+n_distinct(raw2$id) == nrow(raw2)
+
+# NA por variable de interés
+raw2 |>
+  summarise(across(c(anio, platforms, developers, genres, publishers, rating,
+                     suggestions_count),
+                   \(x) sum(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "q_na")
+
+# Rango de las numéricas
+raw2 |>
+  summarise(across(c(rating, suggestions_count, anio),
+                   list(min = \(x) min(x, na.rm = TRUE),
+                        max = \(x) max(x, na.rm = TRUE))))
+```
+
+Resultado esperado: `id` único, `rating` sin NA entre 3.29 y 5.00, `suggestions_count` de 0 a unos 1,700 y `anio` de 1971 a 2025 con 155 NA.
+
+### Diagnóstico de las columnas multivalor
+
+Antes de separar valores en la ingeniería de características hay que revisar dos problemas que ya aparecieron en el EDA de la parte 1.
+
+**a) Fragmentos de nombres partidos por la coma** (por ejemplo, `HAMSTER, Co.`, que al separar por `", "` produce `HAMSTER` y `Co.`):
+
+```{r}
+#| label: p2-diag-fragmentos
+patron_frag <- regex("^(inc|llc|ltd|co|corp|gmbh)\\.?$", ignore_case = TRUE)
+
+contar_fragmentos <- function(datos, col) {
+  datos |>
+    select(id, valor = {{ col }}) |>
+    filter(!is.na(valor)) |>
+    separate_longer_delim(valor, delim = ", ") |>
+    filter(str_detect(valor, patron_frag))
+}
+
+frag_dev <- contar_fragmentos(raw2, developers)
+frag_pub <- contar_fragmentos(raw2, publishers)
+
+c(developers = nrow(frag_dev), publishers = nrow(frag_pub))
+count(frag_dev, valor)
+count(frag_pub, valor)
+```
+
+**b) El texto literal `"Unknown"`**, que no es un NA real. En la parte 1 explicaba por qué `developers` y `publishers` tenían un "Unknown" más que NA (273 frente a 272 y 499 frente a 498).
+
+```{r}
+#| label: p2-diag-unknown
+raw2 |>
+  summarise(across(c(platforms, developers, genres, publishers),
+                   \(x) sum(x == "Unknown", na.rm = TRUE)))
+```
+
+Resultado esperado: 1 fragmento en `developers` (`Co`) y 10 en `publishers` (`Co.`, `LLC`, `Co`), y un `"Unknown"` literal en `developers` y otro en `publishers`.
+
+### Transformación
+
+Reglas (todas por texto, sin usar `rating` ni ningún modelo):
+
+| Regla | Justificación |
+|-----------------------|--------------------------------------------------|
+| Pegar el fragmento `Co`, `Co.`, `LLC`, `Inc`, `Ltd`, `Corp` o `GmbH` al nombre que lo precede | La coma de "Empresa, Co." es parte del nombre; separar por coma lo partiría en dos valores falsos |
+| Convertir el texto literal `"Unknown"` en `NA` | Es un faltante escrito como texto; así todos los faltantes quedan representados igual |
+| Normalizar espacios con `str_squish()` | Evita que "PC" y "PC " cuenten como valores distintos al separar |
+| Mantener `anio` con sus 155 NA | La imputación se calcula con `train` después del split |
+| Mantener las columnas multivalor como texto | La ingeniería de características separa los valores |
+
+```{r}
+#| label: p2-transformacion
+# Une un fragmento de sufijo corporativo con el nombre anterior
+unir_sufijos <- function(x) {
+  x |>
+    str_replace_all(
+      regex(",\\s*(co\\.?|llc|inc\\.?|ltd\\.?|corp\\.?|gmbh)(?=,|$)",
+            ignore_case = TRUE),
+      " \\1"
+    )
+}
+
+etl1 <- raw2 |>
+  mutate(
+    across(c(platforms, developers, genres, publishers), str_squish),
+    across(c(developers, publishers), unir_sufijos),
+    across(c(platforms, developers, genres, publishers),
+           \(x) na_if(x, "Unknown"))
+  )
+```
+
+Verificación: no deben quedar fragmentos entre los valores separados (salvo casos que empiecen la celda, sin nombre previo al cual unirse), el "Unknown" literal debe haber pasado a NA y el número de filas no cambia.
+
+```{r}
+#| label: p2-verif-transformacion
+# Fragmentos restantes (se espera 0 o muy pocos, solo los que abren la celda)
+c(developers = nrow(contar_fragmentos(etl1, developers)),
+  publishers = nrow(contar_fragmentos(etl1, publishers)))
+
+# Ejemplos de celdas corregidas
+raw2 |>
+  select(id, publishers) |>
+  inner_join(select(etl1, id, publishers_nuevo = publishers), by = "id") |>
+  filter(publishers != publishers_nuevo) |>
+  head(8)
+
+# "Unknown" literal
+etl1 |>
+  summarise(across(c(platforms, developers, genres, publishers),
+                   \(x) sum(x == "Unknown", na.rm = TRUE)))
+
+# NA: developers y publishers suben en 1 cada uno
+etl1 |>
+  summarise(across(c(anio, platforms, developers, genres, publishers),
+                   \(x) sum(is.na(x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "q_na")
+
+nrow(etl1) == nrow(raw2)
+```
+
+Resultado esperado: `developers` con 273 NA y `publishers` con 499 NA (los 272 y 498 de antes más el "Unknown" literal), `anio` con 155, `genres` con 366 y `platforms` con 0. Puede quedar algún fragmento que abre la celda (por ejemplo, `LLC, Liquid Bit`): no tiene nombre previo con el cual unirse y se descartará al separar los valores.
+
+### Selección de columnas
+
+| Variable | Decisión | Motivo |
+|--------------------|------------------|-----------------------------------|
+| `id` | Conservar como llave | Identifica el juego y permite vincular con la parte 1; no es predictora |
+| `rating` | Variable objetivo | No se imputa ni se transforma |
+| `anio`, `suggestions_count` | Predictoras numéricas | `anio` conserva sus NA hasta después del split |
+| `platforms`, `developers`, `genres`, `publishers` | Predictoras multivalor (texto) | Se separan en la ingeniería de características |
+| `name`, `image`, `description` | Descartar | Identificador, URL y texto libre fuera del alcance |
+| `released`, `fecha` | Descartar | Sustituidas por `anio` (solo el año es fiable) |
+| `updated` | Descartar | Metadato del registro, no del juego (igual que en la parte 1) |
+
+```{r}
+#| label: p2-seleccion
+df_etl <- etl1 |>
+  select(id, rating, anio, suggestions_count,
+         platforms, developers, genres, publishers) |>
+  mutate(anio = as.integer(anio))
+
+glimpse(df_etl)
+```
+
+### Verificación final
+
+```{r}
+#| label: p2-verif-final
+# Mismas filas y mismo orden que gaming_2025_limpio.csv
+# (el orden importa: el split de la parte 1 es sample() sobre las posiciones)
+stopifnot(nrow(df_etl) == 8963,
+          identical(df_etl$id, raw2$id))
+
+# Tipos: ninguna columna es factor
+df_etl |>
+  summarise(across(everything(), \(x) class(x)[1])) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "clase")
+
+# NA por columna
+colSums(is.na(df_etl))
+
+# El objetivo no cambió respecto a la parte 1
+df_etl |> summarise(media = mean(rating), sd = sd(rating))
+```
+
+Resultado esperado: 8,963 filas, 8 columnas, `rating` con media 3.91 y desviación 0.34 (igual que en la parte 1), `anio` entero y los cuatro campos multivalor como texto.
+
+### Guardado del dataset del ETL
+
+```{r}
+#| label: p2-guardar-etl
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+
+ruta_etl <- here("Data", "Processed", "gaming_2025_etl.csv")
+write_csv(df_etl, ruta_etl)
+
+# Verificación de ida y vuelta
+chk_etl <- read_csv(ruta_etl, show_col_types = FALSE)
+
+dim(chk_etl)                            # 8963 filas y 8 columnas
+identical(names(chk_etl), names(df_etl))
+identical(chk_etl$id, df_etl$id)        # mismo orden
+colSums(is.na(chk_etl))                 # anio 155, developers 273, genres 366, publishers 499
+```
+
+### Bitácora de versiones (parte 2)
+
+| Objeto | Qué se hizo | Filas | Columnas | NA en las variables usadas |
+|-----------|-----------------------|-----------|-----------|----------------|
+| `raw2` | Lectura de `gaming_2025_limpio.csv` (`df2` de la parte 1) | 8,963 | 14 | 1,291 |
+| `etl1` | Sufijos corporativos unidos al nombre, `"Unknown"` a `NA`, espacios normalizados | 8,963 | 14 | 1,293 |
+| `df_etl` | Selección de columnas; `anio` como entero | 8,963 | 8 | 1,293 |
+
+**Decisiones para las secciones siguientes.**
+
+- No se crean factores ni se agrupan niveles raros (`"Other"`): ese corte depende de las frecuencias en `train`.
+- No se imputa `anio`: la mediana se calculará solo con `train` y se acompañará de un indicador de faltante.
+- Los faltantes de `developers`, `genres` y `publishers` se mantienen como `NA` para que la ingeniería de características los convierta en indicadores.
+- El orden de las filas no cambió, de modo que el mismo `set.seed(123)` y `sample()` de la parte 1 reproduce el mismo split 80/20 y los mismos pliegues.
+
+## Split
+
+Se separa el conjunto en entrenamiento y prueba **antes** de la ingeniería de características. Todo lo que aprende de los datos (imputación de `anio`, agrupación de niveles raros, codificaciones, escalado) se calculará solo con `train` y se aplicará después a `test`. El conjunto de prueba se usa una sola vez, en la evaluación final.
+
+### Lectura del dataset del ETL
+
+```{r}
+#| label: p2-lectura-etl
+ruta_etl <- here("Data", "Processed", "gaming_2025_etl.csv")
+
+df_modelo2 <- read_csv(ruta_etl, show_col_types = FALSE)
+
+dim(df_modelo2)   # 8963 filas y 8 columnas
+```
+
+```{r}
+#| label: p2-verif-lectura
+stopifnot(nrow(df_modelo2) == 8963, ncol(df_modelo2) == 8)
+
+# Tipos (las multivalor siguen como texto) y NA
+df_modelo2 |>
+  summarise(across(everything(), \(x) class(x)[1])) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "clase")
+
+colSums(is.na(df_modelo2))   # anio 155, developers 273, genres 366, publishers 499
+```
+
+### División en entrenamiento y prueba
+
+Se usa `createDataPartition()` de `caret` con 80 % para entrenamiento. Como `rating` es numérico, la función lo divide internamente en grupos por cuantiles y muestrea dentro de cada grupo, de modo que `train` y `test` conserven una distribución de `rating` parecida (útil con una distribución multimodal como la de esta variable). La estratificación usa solo el objetivo y no toca los predictores.
+
+```{r}
+#| label: p2-split
+set.seed(123)
+
+idx_train2 <- createDataPartition(df_modelo2$rating, p = 0.8, list = FALSE)[, 1]
+
+train2 <- df_modelo2[idx_train2, ]
+test2  <- df_modelo2[-idx_train2, ]
+
+c(train = nrow(train2), test = nrow(test2))
+```
+
+### Verificación del split
+
+```{r}
+#| label: p2-verif-split
+# Sin traslape y sin pérdida de filas
+length(intersect(train2$id, test2$id))        # debe ser 0
+nrow(train2) + nrow(test2) == nrow(df_modelo2)
+
+# Distribución del objetivo en cada conjunto
+bind_rows(
+  train = summarise(train2, n = n(), media = mean(rating), de = sd(rating),
+                    q25 = quantile(rating, .25), mediana = median(rating),
+                    q75 = quantile(rating, .75)),
+  test  = summarise(test2,  n = n(), media = mean(rating), de = sd(rating),
+                    q25 = quantile(rating, .25), mediana = median(rating),
+                    q75 = quantile(rating, .75)),
+  .id = "conjunto"
+)
+```
+
+```{r}
+#| label: p2-verif-na-split
+# Faltantes por conjunto: deben repartirse en proporciones parecidas
+bind_rows(
+  train = summarise(train2, across(c(anio, developers, genres, publishers),
+                                   \(x) round(100 * mean(is.na(x)), 2))),
+  test  = summarise(test2,  across(c(anio, developers, genres, publishers),
+                                   \(x) round(100 * mean(is.na(x)), 2))),
+  .id = "conjunto"
+)
+```
+
+### Línea base en prueba
+
+Con este split se recalcula la línea base: predecir siempre la media del entrenamiento.
+
+```{r}
+#| label: p2-linea-base
+rmse_base2 <- sqrt(mean((test2$rating - mean(train2$rating))^2))
+rmse_base2
+```
+
+### Validación cruzada dentro del entrenamiento
+
+Para ajustar hiperparámetros se usa validación cruzada de 10 pliegues solo sobre `train2`. `createFolds()` también estratifica por `rating`. Los pliegues se definen una vez y se reutilizan en todos los modelos, de modo que la comparación entre ellos y entre versiones de variables sea justa.
+
+```{r}
+#| label: p2-folds
+set.seed(123)
+
+folds_index2 <- createFolds(train2$rating, k = 10, list = TRUE, returnTrain = TRUE)
+folds_out2   <- lapply(folds_index2, \(i) setdiff(seq_len(nrow(train2)), i))
+
+# Tamaño de cada pliegue de validación
+sapply(folds_out2, length)
+```
+
+```{r}
+#| label: p2-ctrl
+# Control de entrenamiento común para todos los modelos de la parte 2
+ctrl2 <- trainControl(
+  method   = "cv",
+  number   = 10,
+  index    = folds_index2,
+  indexOut = folds_out2
+)
+```
+
+```{r}
+#| label: p2-verif-folds
+# Cada fila de train2 aparece exactamente una vez en un pliegue de validación
+all(sort(unlist(folds_out2)) == seq_len(nrow(train2)))
+
+# Rating medio por pliegue de validación (deben ser parecidos)
+sapply(folds_out2, \(i) round(mean(train2$rating[i]), 3))
+```
+
+**Resultado esperado.** Alrededor de 7,170 juegos en `train2` y 1,793 en `test2`; medias de `rating` casi idénticas en ambos conjuntos (≈ 3.91); sin traslape de `id`; 10 pliegues de unos 717 juegos con medias parecidas.
+
+**Comparación con la parte 1.** Este split **no es el mismo** que el de la parte 1: allí se usó `sample()` simple y aquí `createDataPartition()`, que da otra partición (y otro RMSE de línea base). Por eso los resultados de la parte 1 no se pueden comparar directamente con los de esta versión. Para una comparación justa hay que volver a ajustar los cuatro modelos de la parte 1 (sin ingeniería de características) con `train2`/`test2` y `ctrl2`, y usar esos resultados como referencia.
+
+```{r}
+#| label: p2-split-parte1
+#| eval: false
+# Alternativa: reproducir el split exacto de la parte 1 (sample simple, semilla 123).
+# Solo es válida si df_modelo2 conserva el orden de filas de la parte 1 (así es).
+set.seed(123)
+idx_train_p1 <- sample(nrow(df_modelo2), size = floor(0.8 * nrow(df_modelo2)))
+train2 <- df_modelo2[idx_train_p1, ]
+test2  <- df_modelo2[-idx_train_p1, ]
+# Los pliegues de la parte 1 eran: set.seed(123); sample(rep(1:10, length.out = nrow(train2)))
+```
+
+## Ingeniería de características
+
+Esta sección convierte las variables del ETL en predictores más informativos. Todo lo que se **aprende de los datos** (la mediana de `anio`, el centrado, los vocabularios de plataformas, géneros, editores y desarrolladores, y las frecuencias de editores y desarrolladores) se calcula **solo con `train2`** y se aplica después, sin recalcular, a `test2`. Ninguna transformación usa `rating`, y no se usa ningún modelo para preparar los datos.
+
+### Qué se crea y por qué
+
+| Grupo | Variables nuevas | Justificación (EDA) |
+|-------------------|--------------------------|----------------------------|
+| `anio` | `anio_z`, `anio_z2`, `anio_faltante` | El EDA mostró una relación no lineal (descenso hasta \~2014 y recuperación). El término cuadrático permite que un modelo lineal capture esa curva. Los 155 faltantes se imputan con la mediana de `train2` y se marcan con un indicador, porque no eran completamente aleatorios |
+| Sugerencias | `sugerencias`, `sugerencias_cero` | Los 0 (\~50 juegos) parecen datos no registrados: se marcan y se sustituyen por la mediana de los valores positivos de `train2` |
+| Plataformas | `plat_*` (una por plataforma frecuente), `plat_otro`, `n_plataformas` | Un juego aparece en varias plataformas (hasta 22) y las combinaciones completas se fragmentaban en miles de niveles. Los indicadores por plataforma individual evitan eso |
+| Géneros | `gen_*`, `gen_otro`, `n_generos`, `genero_faltante` | Un juego puede tener varios géneros; hay 19 géneros reales |
+| Editores | `pub_*`, `pub_otro`, `n_publishers`, `exper_pub`, `publisher_faltante` | El editor fue la variable categórica con más separación en el EDA. `exper_pub` es el logaritmo del mayor número de juegos de `train2` entre los editores del juego (tamaño o trayectoria del editor) |
+| Desarrolladores | `dev_*`, `dev_otro`, `n_developers`, `exper_dev`, `developer_faltante` | En la parte 1, el 89.5 % de los desarrolladores caía en `"Other"`. Con indicadores por desarrollador frecuente se recupera información |
+| Relación | `autopublicado` | 1 si el juego comparte al menos un nombre entre `developers` y `publishers` (típico del desarrollo independiente) |
+
+**Umbral de frecuencia.** Se crea un indicador solo para los valores que aparecen en al menos `UMBRAL` juegos de `train2` (30, el mismo corte de la parte 1). Los demás se resumen en un indicador `*_otro`. Con ese criterio un valor nunca queda sin ejemplos en entrenamiento, y los valores nuevos de `test2` caen en `*_otro`.
+
+### Funciones auxiliares
+
+```{r}
+#| label: p2-fe-funciones
+UMBRAL <- 30
+
+# Tabla de frecuencias (en juegos) de los valores de una columna multivalor
+tabla_valores <- function(x) {
+  v <- unlist(str_split(x[!is.na(x)], ", "))
+  t <- table(v)
+  sort(setNames(as.numeric(t), names(t)), decreasing = TRUE)
+}
+
+# Cada celda como un vector de valores (NA -> vector vacío)
+lista_valores <- function(x) {
+  lapply(str_split(x, ", "), \(v) v[!is.na(v)])
+}
+
+# Valores que alcanzan el umbral
+vocabulario <- function(tab, umbral = UMBRAL) names(tab)[tab >= umbral]
+
+# Indicadores 0/1 por valor del vocabulario, más un indicador "otro"
+multi_hot <- function(lista, vocab, prefijo) {
+  n   <- length(lista)
+  idx <- rep(seq_len(n), lengths(lista))
+  val <- unlist(lista, use.names = FALSE)
+  col <- match(val, vocab)
+  ok  <- !is.na(col)
+
+  m <- matrix(0L, nrow = n, ncol = length(vocab))
+  m[cbind(idx[ok], col[ok])] <- 1L
+  colnames(m) <- paste0(prefijo, "_", vocab)
+
+  otro <- integer(n)
+  otro[unique(idx[!ok])] <- 1L
+
+  out <- as_tibble(m, .name_repair = "minimal")
+  out[[paste0(prefijo, "_otro")]] <- otro
+  out
+}
+
+# log(1 + mayor frecuencia, calculada en train, entre los valores de la celda)
+experiencia <- function(lista, tab) {
+  vapply(lista, \(l) {
+    f <- as.numeric(tab[l])
+    f[is.na(f)] <- 0
+    if (length(f) == 0) 0 else log1p(max(f))
+  }, numeric(1))
+}
+```
+
+### Parámetros aprendidos con el entrenamiento
+
+```{r}
+#| label: p2-fe-parametros
+anio_imp_train <- if_else(is.na(train2$anio),
+                          as.integer(round(median(train2$anio, na.rm = TRUE))),
+                          train2$anio)
+
+fe_par <- list(
+  mediana_anio = as.integer(round(median(train2$anio, na.rm = TRUE))),
+  media_anio   = mean(anio_imp_train),
+  sd_anio      = sd(anio_imp_train),
+  mediana_sug  = median(train2$suggestions_count[train2$suggestions_count > 0]),
+  tab_pla      = tabla_valores(train2$platforms),
+  tab_gen      = tabla_valores(train2$genres),
+  tab_pub      = tabla_valores(train2$publishers),
+  tab_dev      = tabla_valores(train2$developers)
+)
+
+fe_par[c("mediana_anio", "media_anio", "sd_anio", "mediana_sug")]
+
+# Tamaño de cada vocabulario (valores con al menos UMBRAL juegos en train2)
+c(plataformas   = length(vocabulario(fe_par$tab_pla)),
+  generos       = length(vocabulario(fe_par$tab_gen)),
+  editores      = length(vocabulario(fe_par$tab_pub)),
+  desarrolladores = length(vocabulario(fe_par$tab_dev)))
+```
+
+### Función de transformación
+
+La misma función, con los mismos parámetros, se aplica a entrenamiento y prueba.
+
+```{r}
+#| label: p2-fe-funcion
+aplicar_fe <- function(datos, par) {
+  l_pla <- lista_valores(datos$platforms)
+  l_gen <- lista_valores(datos$genres)
+  l_pub <- lista_valores(datos$publishers)
+  l_dev <- lista_valores(datos$developers)
+
+  anio_imp <- if_else(is.na(datos$anio), par$mediana_anio, datos$anio)
+
+  base <- tibble(
+    id               = datos$id,
+    rating           = datos$rating,
+    anio_z           = (anio_imp - par$media_anio) / par$sd_anio,
+    anio_z2          = anio_z^2,
+    anio_faltante    = as.integer(is.na(datos$anio)),
+    sugerencias_cero = as.integer(datos$suggestions_count == 0),
+    sugerencias      = if_else(datos$suggestions_count == 0,
+                               par$mediana_sug, datos$suggestions_count)
+  )
+
+  otros <- tibble(
+    exper_pub          = experiencia(l_pub, par$tab_pub),
+    exper_dev          = experiencia(l_dev, par$tab_dev),
+    autopublicado      = as.integer(map2_lgl(l_dev, l_pub,
+                                             \(d, p) length(intersect(d, p)) > 0)),
+    genero_faltante    = as.integer(is.na(datos$genres)),
+    developer_faltante = as.integer(is.na(datos$developers)),
+    publisher_faltante = as.integer(is.na(datos$publishers)),
+    # los conteos van al final: n_generos suele ser la suma exacta de los gen_*
+    n_plataformas      = lengths(l_pla),
+    n_generos          = lengths(l_gen),
+    n_publishers       = lengths(l_pub),
+    n_developers       = lengths(l_dev)
+  )
+
+  bind_cols(
+    base,
+    multi_hot(l_pla, vocabulario(par$tab_pla), "plat"),
+    multi_hot(l_gen, vocabulario(par$tab_gen), "gen"),
+    multi_hot(l_pub, vocabulario(par$tab_pub), "pub"),
+    multi_hot(l_dev, vocabulario(par$tab_dev), "dev"),
+    otros
+  ) |>
+    clean_names()
+}
+```
+
+```{r}
+#| label: p2-fe-aplicar
+train_fe <- aplicar_fe(train2, fe_par)
+test_fe  <- aplicar_fe(test2,  fe_par)
+
+dim(train_fe)
+dim(test_fe)
+```
+
+### Verificación
+
+```{r}
+#| label: p2-fe-verificacion
+# Mismas columnas, mismo orden y mismas filas que los conjuntos originales
+identical(names(train_fe), names(test_fe))
+c(nrow(train_fe) == nrow(train2), nrow(test_fe) == nrow(test2))
+identical(train_fe$id, train2$id)
+identical(test_fe$id,  test2$id)
+
+# Sin NA y el objetivo intacto
+c(na_train = sum(is.na(train_fe)), na_test = sum(is.na(test_fe)))
+all.equal(train_fe$rating, train2$rating)
+
+# Las variables numéricas de train quedan centradas
+train_fe |>
+  summarise(media_anio_z = mean(anio_z), sd_anio_z = sd(anio_z),
+            min_sug = min(sugerencias), n_sug_cero = sum(sugerencias_cero))
+```
+
+```{r}
+#| label: p2-fe-valores-nuevos
+# Juegos de prueba con al menos un valor fuera del vocabulario de train
+test_fe |>
+  summarise(across(c(plat_otro, gen_otro, pub_otro, dev_otro),
+                   \(x) round(100 * mean(x), 1)))
+```
+
+### Filtrado de columnas inútiles
+
+Se revisan dos problemas, solo con `train_fe`: columnas constantes y columnas que son combinación lineal exacta de otras (por ejemplo, `n_generos` suele ser la suma de los indicadores de género). Ambas hacen que la regresión múltiple deje coeficientes sin estimar. Las columnas que se quitan se decidieron con `train_fe` y se quitan igual de `test_fe`.
+
+```{r}
+#| label: p2-fe-filtrado
+X_train <- train_fe |> select(-id, -rating)
+
+cero_var <- names(X_train)[vapply(X_train, \(x) var(x) == 0, logical(1))]
+
+lc <- findLinearCombos(as.matrix(X_train))
+cols_dep <- names(X_train)[lc$remove]
+
+list(varianza_cero = cero_var, combinacion_lineal = cols_dep)
+```
+
+Si `cols_dep` no contiene `n_generos` (u otro conteo) y en cambio señala un indicador, quita a mano el conteo en lugar del indicador: `cols_dep <- "n_generos"`.
+
+```{r}
+#| label: p2-fe-quitar
+cols_quitar <- union(cero_var, cols_dep)
+
+train_fe <- train_fe |> select(-any_of(cols_quitar))
+test_fe  <- test_fe  |> select(-any_of(cols_quitar))
+
+# Ya no quedan dependencias lineales exactas
+findLinearCombos(as.matrix(select(train_fe, -id, -rating)))$remove
+```
+
+### Grupos de variables
+
+Las variables se organizan por grupo para poder medir después cuánto aporta cada técnica (se agregan al modelo base de uno en uno).
+
+```{r}
+#| label: p2-fe-grupos
+nombres <- names(train_fe)
+
+grupos_fe <- list(
+  anio        = intersect(c("anio_z", "anio_z2", "anio_faltante"), nombres),
+  sugerencias = intersect(c("sugerencias", "sugerencias_cero"), nombres),
+  plataformas = intersect(c(nombres[str_starts(nombres, "plat_")], "n_plataformas"), nombres),
+  generos     = intersect(c(nombres[str_starts(nombres, "gen_")], "n_generos",
+                            "genero_faltante"), nombres),
+  editores    = intersect(c(nombres[str_starts(nombres, "pub_")], "n_publishers",
+                            "exper_pub", "publisher_faltante"), nombres),
+  desarrolladores = intersect(c(nombres[str_starts(nombres, "dev_")], "n_developers",
+                                "exper_dev", "developer_faltante"), nombres),
+  relacion    = intersect("autopublicado", nombres)
+)
+
+map_int(grupos_fe, length)
+
+# Todas las columnas predictoras quedaron en algún grupo (debe ser TRUE)
+setequal(unlist(grupos_fe), setdiff(nombres, c("id", "rating")))
+```
+
+### Guardado
+
+```{r}
+#| label: p2-fe-guardar
+write_csv(train_fe, here("Data", "Processed", "gaming_2025_fe_train.csv"))
+write_csv(test_fe,  here("Data", "Processed", "gaming_2025_fe_test.csv"))
+```
+
+Para ajustar un modelo con estos datos, `id` queda fuera de los predictores:
+
+```{r}
+#| label: p2-fe-formula
+datos_train <- train_fe |> select(-id)
+datos_test  <- test_fe  |> select(-id)
+
+formula_fe <- rating ~ .
+```
+### Visualización de la ingenieria de caracteristicas
+
+```{r}
+str(datos_train)
+```
+
+
+### Decisiones y limitaciones
+
+- **Escalado:** no se hace aquí. Los modelos que lo necesitan (kNN, SVM) lo calcularán con `train` dentro de la validación cruzada (`preProcess` en `caret`, `scale` interno en `svm`).
+- **Dimensión:** los indicadores multiplican las columnas (más que en la parte 1), lo que puede perjudicar a kNN. Conviene vigilarlo en el modelado.
+- **Umbral:** `UMBRAL = 30` se hereda de la parte 1; no se ajusta con el objetivo. Si se quisiera cambiar, sería un hiperparámetro más.
+- **Indicadores `*_otro`:** juntan valores muy distintos entre sí (editores y desarrolladores poco frecuentes), por lo que aportan poca información individual.
+- **Imputación:** la mediana de `anio` y la de `sugerencias` son parámetros de `train2`; el indicador de faltante permite que el modelo trate esos casos distinto.
+- **Técnicas que no se aplicaron (se consultarán antes de hacerlo):** codificación por media del objetivo (target encoding), interacciones entre variables, transformaciones logarítmicas de `sugerencias`, discretización de `anio` y cualquier remuestreo.
+
+
+## Ajuste de hiperparámetros
+
+En esta sección se eligen los hiperparámetros de cada modelo con validación cruzada de 10 pliegues **solo dentro de `train2`**, usando los mismos pliegues (`folds_index2`, `folds_out2`, `ctrl2`) para todos. El conjunto de prueba no interviene. La métrica es el RMSE de validación cruzada, que es la misma métrica principal de la parte 1.
+
+| Modelo | Hiperparámetros | Cómo se ajusta |
+|------------------|------------------|------------------------------------|
+| Regresión múltiple | Ninguno | No hay nada que ajustar; solo se registra su RMSE de validación cruzada como referencia |
+| kNN | `k` | `caret` (`method = "knn"`), con centrado y escalado dentro de cada pliegue |
+| Árbol de regresión | `cp` | `caret` (`method = "rpart"`), con regla de una desviación estándar |
+| SVM de regresión | `cost`, `gamma`, `epsilon` | `e1071`, con validación cruzada propia sobre los mismos pliegues (con `caret`/`kernlab` fue demasiado lento en la parte 1) |
+
+Los datos de entrada son los de la ingeniería de características: `datos_train` (sin `id`) y `formula_fe`.
+
+### Línea base y regresión múltiple en validación cruzada
+
+La línea base es predecir, en cada pliegue, la media de los pliegues de entrenamiento. Sirve de referencia para todos los RMSE de validación cruzada de esta sección.
+
+```{r}
+#| label: p2-hp-base
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+
+rmse_base_cv <- mean(vapply(seq_along(folds_index2), \(k) {
+  y_in  <- train2$rating[folds_index2[[k]]]
+  y_out <- train2$rating[folds_out2[[k]]]
+  rmse(y_out, mean(y_in))
+}, numeric(1)))
+
+rmse_base_cv
+```
+
+```{r}
+#| label: p2-hp-lm
+set.seed(123)
+modelo_lm_hp <- train(
+  formula_fe,
+  data      = datos_train,
+  method    = "lm",
+  trControl = ctrl2,
+  metric    = "RMSE"
+)
+
+modelo_lm_hp$results
+```
+
+Verificación: ningún coeficiente debe quedar sin estimar.
+
+```{r}
+#| label: p2-hp-lm-verif
+length(coef(modelo_lm_hp$finalModel))
+sum(is.na(coef(modelo_lm_hp$finalModel)))   # debe ser 0
+```
+
+### kNN: número de vecinos
+
+La rejilla incluye valores grandes porque, con señal débil, un `k` alto suele estabilizar el promedio (en la parte 1 el mejor fue `k` = 41).
+
+```{r}
+#| label: p2-hp-knn
+set.seed(123)
+tiempo_knn <- system.time(
+  modelo_knn_hp <- train(
+    formula_fe,
+    data       = datos_train,
+    method     = "knn",
+    preProcess = c("center", "scale"),
+    tuneGrid   = expand.grid(k = c(5, 11, 21, 31, 41, 51, 71, 101, 151, 201)),
+    trControl  = ctrl2,
+    metric     = "RMSE"
+  )
+)
+
+tiempo_knn["elapsed"]
+modelo_knn_hp$results
+modelo_knn_hp$bestTune
+```
+
+```{r}
+#| label: p2-hp-knn-grafica
+plot(modelo_knn_hp)
+```
+
+Si el mejor `k` queda en el extremo de la rejilla (5 o 201), se amplía el rango y se vuelve a ajustar.
+
+### Árbol de regresión: parámetro de complejidad
+
+En la parte 1 el árbol se limitó a mano (profundidad 4 y `cp` = 0.002). Aquí se deja crecer más (`maxdepth` = 15, mínimo de 20 juegos por hoja) y se elige `cp` por validación cruzada. Se usa la regla de una desviación estándar: entre los `cp` cuyo RMSE está a menos de una desviación estándar del mejor, se elige el árbol más simple. Con una señal tan débil, eso evita árboles que sobreajustan por una mejora mínima.
+
+```{r}
+#| label: p2-hp-arbol
+ctrl_tree <- ctrl2
+ctrl_tree$selectionFunction <- "oneSE"
+
+set.seed(123)
+modelo_tree_hp <- train(
+  formula_fe,
+  data      = datos_train,
+  method    = "rpart",
+  tuneGrid  = data.frame(cp = c(0.0002, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.02)),
+  control   = rpart.control(maxdepth = 15, minbucket = 20),
+  trControl = ctrl_tree,
+  metric    = "RMSE"
+)
+
+modelo_tree_hp$results
+modelo_tree_hp$bestTune    # cp elegido con la regla de una desviación estándar
+```
+
+```{r}
+#| label: p2-hp-arbol-comparacion
+# cp con el RMSE mínimo y cp elegido con la regla de una desviación estándar
+bind_rows(
+  minimo = slice_min(modelo_tree_hp$results, RMSE, n = 1),
+  un_se  = merge(modelo_tree_hp$bestTune, modelo_tree_hp$results),
+  .id = "criterio"
+)
+
+plot(modelo_tree_hp)
+```
+
+Si el `cp` mínimo queda en el extremo inferior de la rejilla (0.0002), conviene probar valores menores. Si se prefiere el árbol con el RMSE mínimo en lugar del más simple, se cambia `"oneSE"` por `"best"` en `ctrl_tree` y se vuelve a ajustar.
+
+### SVM de regresión: `cost`, `gamma` y `epsilon`
+
+Se usa `svm()` de `e1071` con kernel radial, igual que en la parte 1, que estandariza los predictores y el objetivo internamente. En la parte 1 los mejores valores (`cost` = 1, `gamma` = 0.01) estaban en el borde de la rejilla, así que aquí la rejilla es más amplia. El ajuste se hace en tres etapas para limitar el tiempo:
+
+1.  **Rejilla gruesa** de `cost` y `gamma` con 3 pliegues.
+2.  **Confirmación** de las 3 mejores combinaciones con los 10 pliegues.
+3.  **Revisión de `epsilon`** con la mejor combinación (en la parte 1 casi no influyó).
+
+```{r}
+#| label: p2-hp-svm-funcion
+cv_svr <- function(cost, gamma, epsilon = 0.2, folds = 1:3) {
+  errores <- vapply(folds, \(k) {
+    tr <- datos_train[folds_index2[[k]], ]
+    va <- datos_train[folds_out2[[k]], ]
+    m <- svm(
+      formula_fe,
+      data      = tr,
+      type      = "eps-regression",
+      kernel    = "radial",
+      cost      = cost,
+      gamma     = gamma,
+      epsilon   = epsilon,
+      cachesize = 500
+    )
+    rmse(va$rating, predict(m, va))
+  }, numeric(1))
+
+  c(rmse_cv = mean(errores), rmse_sd = sd(errores))
+}
+```
+
+**Etapa 1: rejilla gruesa (3 pliegues).**
+
+```{r}
+#| label: p2-hp-svm-etapa1
+grid_svm <- expand.grid(
+  cost  = c(0.5, 1, 2, 4),
+  gamma = c(0.002, 0.005, 0.01, 0.02)
+)
+
+tiempo_svm1 <- system.time({
+  res <- t(sapply(seq_len(nrow(grid_svm)),
+                  \(i) cv_svr(grid_svm$cost[i], grid_svm$gamma[i])))
+})
+
+grid_svm <- bind_cols(grid_svm, as_tibble(res))
+
+tiempo_svm1["elapsed"]
+arrange(grid_svm, rmse_cv)
+```
+
+```{r}
+#| label: p2-hp-svm-grafica
+ggplot(grid_svm, aes(factor(gamma), factor(cost), fill = rmse_cv)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(rmse_cv, 4))) +
+  scale_fill_gradient(low = "steelblue", high = "white", name = "RMSE CV") +
+  labs(title = "SVM: RMSE de validación cruzada (3 pliegues)",
+       x = "gamma", y = "cost")
+```
+
+**Etapa 2: confirmación con los 10 pliegues.**
+
+```{r}
+#| label: p2-hp-svm-etapa2
+top3 <- grid_svm |> slice_min(rmse_cv, n = 3) |> select(cost, gamma)
+
+tiempo_svm2 <- system.time({
+  res10 <- t(sapply(seq_len(nrow(top3)),
+                    \(i) cv_svr(top3$cost[i], top3$gamma[i], folds = 1:10)))
+})
+
+top3 <- bind_cols(top3, as_tibble(res10))
+
+tiempo_svm2["elapsed"]
+arrange(top3, rmse_cv)
+
+mejor_svm <- slice_min(top3, rmse_cv, n = 1)
+mejor_svm
+```
+
+Si la mejor combinación queda en un extremo de la rejilla de la etapa 1 (`cost` = 0.5 o 4; `gamma` = 0.002 o 0.02), se amplía el rango en esa dirección y se repiten las etapas 1 y 2.
+
+**Etapa 3: revisión de `epsilon`.**
+
+```{r}
+#| label: p2-hp-svm-etapa3
+grid_eps <- tibble(epsilon = c(0.05, 0.1, 0.2, 0.4))
+
+res_eps <- t(sapply(grid_eps$epsilon,
+                    \(e) cv_svr(mejor_svm$cost, mejor_svm$gamma, epsilon = e)))
+
+grid_eps <- bind_cols(grid_eps, as_tibble(res_eps))
+grid_eps
+
+mejor_eps <- grid_eps$epsilon[which.min(grid_eps$rmse_cv)]
+mejor_eps
+```
+
+### Resumen de hiperparámetros elegidos
+
+```{r}
+#| label: p2-hp-resumen
+# Fila de validación cruzada del modelo elegido en caret
+fila_cv <- function(m) merge(m$bestTune, m$results)
+
+resumen_hp <- tibble(
+  modelo = c("Línea base (media)", "Regresión múltiple", "kNN",
+             "Árbol de regresión", "SVM"),
+  hiperparametros = c(
+    "—",
+    "ninguno",
+    paste0("k = ", modelo_knn_hp$bestTune$k),
+    paste0("cp = ", modelo_tree_hp$bestTune$cp),
+    paste0("cost = ", mejor_svm$cost, ", gamma = ", mejor_svm$gamma,
+           ", epsilon = ", mejor_eps)
+  ),
+  rmse_cv = c(
+    rmse_base_cv,
+    modelo_lm_hp$results$RMSE,
+    fila_cv(modelo_knn_hp)$RMSE,
+    fila_cv(modelo_tree_hp)$RMSE,
+    mejor_svm$rmse_cv
+  )
+) |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - rmse_cv / rmse_base_cv), 2),
+         rmse_cv = round(rmse_cv, 4))
+
+resumen_hp
+```
+
+```{r}
+#| label: p2-hp-guardar
+# Guarda lo elegido para retomar el trabajo sin repetir el ajuste
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+
+hiperparametros_p2 <- list(
+  k       = modelo_knn_hp$bestTune$k,
+  cp      = modelo_tree_hp$bestTune$cp,
+  cost    = mejor_svm$cost,
+  gamma   = mejor_svm$gamma,
+  epsilon = mejor_eps
+)
+
+saveRDS(hiperparametros_p2, here("Data", "Processed", "hiperparametros_p2.rds"))
+hiperparametros_p2
+```
+
+### Decisiones y limitaciones
+
+- **Todo con validación cruzada dentro de `train2`.** El conjunto de prueba no se usó para elegir nada; se usará una sola vez, en la evaluación.
+- **Elegir el mejor RMSE de validación cruzada sesga un poco hacia arriba el resultado** (se elige entre varias combinaciones con los mismos pliegues). Por eso la comparación definitiva es la del conjunto de prueba.
+- **Árbol:** el criterio de una desviación estándar favorece un árbol más simple que el de RMSE mínimo; si ambos cp difieren mucho, conviene mencionarlo en el informe.
+- **SVM:** `epsilon` y la rejilla se ajustan con 3 pliegues para limitar el tiempo; solo las 3 mejores combinaciones se confirman con los 10. La rejilla sigue siendo una exploración parcial, no una búsqueda exhaustiva.
+- **kNN:** el escalado estandariza también los indicadores 0/1; los indicadores poco frecuentes quedan con un peso alto en la distancia. Es una decisión heredada de la parte 1 y se puede revisar después.
+- **Diferencias pequeñas entre modelos.** En la parte 1 los cuatro modelos diferían en milésimas de RMSE. Si pasa lo mismo aquí, las diferencias de validación cruzada entre combinaciones de hiperparámetros deben leerse con cuidado, considerando la desviación estándar entre pliegues.
+
+
+## Modelado
+
+En esta sección se ajusta cada modelo final sobre **todo `train2`** con los hiperparámetros elegidos en la sección anterior. El conjunto de prueba no se toca: todo lo que se imprime y grafica aquí usa solo `train2`.
+
+Para cada modelo se reportan dos tipos de resultado, porque no significan lo mismo:
+
+- **Ajuste en entrenamiento:** el modelo predice los mismos juegos con los que se ajustó. Siempre es optimista, y mucho más en modelos flexibles (en el kNN el propio juego cuenta como su vecino).
+- **Fuera de pliegue (OOF):** cada juego de `train2` se predice con un modelo ajustado **sin ese juego**, usando los mismos 10 pliegues de la validación cruzada. Es la mejor aproximación, usando solo `train2`, de cómo se comportará el modelo con juegos nuevos, y es la que sirve para formular hipótesis sobre `test2`.
+
+La diferencia entre ambos indica cuánto sobreajusta el modelo.
+
+### Preparación común
+
+```{r}
+#| label: p2-mod-comun
+# Hiperparámetros elegidos (si se reinició la sesión, se leen del archivo guardado)
+hp <- if (exists("hiperparametros_p2")) hiperparametros_p2 else
+  readRDS(here("Data", "Processed", "hiperparametros_p2.rds"))
+hp
+
+# Clases por terciles de rating, con los cortes de train2 (solo para describir el comportamiento)
+cortes_tr  <- quantile(train2$rating, probs = c(1/3, 2/3))
+a_clase_tr <- function(x) cut(x, breaks = c(-Inf, cortes_tr, Inf),
+                              labels = c("Bajo", "Medio", "Alto"))
+cortes_tr
+```
+
+```{r}
+#| label: p2-mod-funciones
+# --- Métricas -------------------------------------------------------------
+metricas_tr <- function(obs, pred, modelo, tipo) {
+  tibble(
+    modelo   = modelo,
+    tipo     = tipo,
+    RMSE     = rmse(obs, pred),
+    MAE      = mean(abs(obs - pred)),
+    R2       = 1 - sum((obs - pred)^2) / sum((obs - mean(obs))^2),
+    sd_pred  = sd(pred),
+    razon_sd = sd(pred) / sd(obs)      # 1 = misma dispersión que el rating real
+  )
+}
+
+tabla_clases <- function(obs, pred) {
+  tibble(
+    clase     = c("Bajo", "Medio", "Alto"),
+    observado = as.numeric(prop.table(table(a_clase_tr(obs)))),
+    predicho  = as.numeric(prop.table(table(a_clase_tr(pred))))
+  ) |>
+    mutate(across(c(observado, predicho), \(x) round(100 * x, 1)))
+}
+
+# --- Gráficas -------------------------------------------------------------
+graf_obs_pred <- function(obs, pred, titulo) {
+  ggplot(tibble(obs, pred), aes(pred, obs)) +
+    geom_point(alpha = 0.15) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "firebrick") +
+    geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "steelblue") +
+    coord_cartesian(xlim = range(obs), ylim = range(obs)) +
+    labs(title = titulo,
+         subtitle = "Línea punteada: predicción perfecta. Línea azul: tendencia real",
+         x = "Rating predicho (fuera de pliegue)", y = "Rating observado")
+}
+
+graf_dens <- function(obs, pred, titulo) {
+  bind_rows(tibble(valor = obs, serie = "Observado"),
+            tibble(valor = pred, serie = "Predicho (OOF)")) |>
+    ggplot(aes(valor, fill = serie)) +
+    geom_density(alpha = 0.4) +
+    labs(title = titulo, x = "Rating", y = "Densidad", fill = NULL)
+}
+
+# --- Predicciones fuera de pliegue ----------------------------------------
+# ajustar(tr) devuelve un modelo; predecir(modelo, nuevos) devuelve las predicciones
+oof_pred <- function(ajustar, predecir) {
+  pred <- numeric(nrow(datos_train))
+  for (k in seq_along(folds_index2)) {
+    tr <- datos_train[folds_index2[[k]], ]
+    va <- datos_train[folds_out2[[k]], ]
+    pred[folds_out2[[k]]] <- predecir(ajustar(tr), va)
+  }
+  pred
+}
+```
+
+```{r}
+#| label: p2-mod-ajustadores
+# Una función para ajustar y otra para predecir, por modelo (se reutilizan en OOF y en las curvas de efecto)
+ajustar_lm  <- function(tr) lm(formula_fe, data = tr)
+predecir_lm <- function(mod, nuevos) predict(mod, nuevos)
+
+ajustar_knn <- function(tr) {
+  x  <- select(tr, -rating)
+  pp <- preProcess(x, method = c("center", "scale"))
+  list(pp = pp, m = knnreg(predict(pp, x), tr$rating, k = hp$k))
+}
+predecir_knn <- function(mod, nuevos) {
+  predict(mod$m, predict(mod$pp, select(nuevos, -rating)))
+}
+
+ajustar_tree <- function(tr, xval = 0) {
+  rpart(formula_fe, data = tr, method = "anova",
+        control = rpart.control(cp = hp$cp, maxdepth = 15, minbucket = 20, xval = xval))
+}
+predecir_tree <- function(mod, nuevos) predict(mod, nuevos)
+
+ajustar_svm <- function(tr) {
+  svm(formula_fe, data = tr, type = "eps-regression", kernel = "radial",
+      cost = hp$cost, gamma = hp$gamma, epsilon = hp$epsilon, cachesize = 500)
+}
+predecir_svm <- function(mod, nuevos) as.numeric(predict(mod, nuevos))
+```
+
+**Curvas de efecto (dependencia parcial).** Sirven para interpretar cualquier modelo, incluso los que no tienen coeficientes. Se toma una muestra de 300 juegos de `train2`, se fija una variable en cada valor de una rejilla (dejando las demás como están) y se promedian las predicciones. La curva resultante muestra qué espera el modelo, en promedio, cuando esa variable cambia. Se usan tres variables: año de lanzamiento, sugerencias y experiencia del editor.
+
+```{r}
+#| label: p2-mod-pd
+set.seed(123)
+muestra_pd <- datos_train[sample(nrow(datos_train), 300), ]
+
+grid_pd <- list(
+  anio        = c(1990, 1995, 2000, 2005, 2010, 2015, 2020, 2025),
+  sugerencias = unique(round(quantile(datos_train$sugerencias,
+                                      probs = seq(0.05, 0.95, length.out = 8)))),
+  exper_pub   = unique(round(quantile(datos_train$exper_pub,
+                                      probs = seq(0.05, 0.95, length.out = 8)), 3))
+)
+
+fijar_anio <- function(d, a) {
+  z <- (a - fe_par$media_anio) / fe_par$sd_anio
+  d$anio_z <- z
+  d$anio_z2 <- z^2
+  d$anio_faltante <- 0L
+  d
+}
+fijar_sug <- function(d, g) { d$sugerencias <- g; d$sugerencias_cero <- 0L; d }
+fijar_exp <- function(d, g) { d$exper_pub <- g; d }
+
+pd_curvas <- function(mod, predecir, nombre) {
+  calc <- function(grid, setter) {
+    vapply(grid, \(g) mean(predecir(mod, setter(muestra_pd, g))), numeric(1))
+  }
+  bind_rows(
+    tibble(variable = "Año de lanzamiento", x = grid_pd$anio,
+           pred = calc(grid_pd$anio, fijar_anio)),
+    tibble(variable = "Sugerencias", x = grid_pd$sugerencias,
+           pred = calc(grid_pd$sugerencias, fijar_sug)),
+    tibble(variable = "Experiencia del editor (log)", x = grid_pd$exper_pub,
+           pred = calc(grid_pd$exper_pub, fijar_exp))
+  ) |>
+    mutate(modelo = nombre)
+}
+
+graf_pd <- function(pd) {
+  ggplot(pd, aes(x, pred, color = modelo)) +
+    geom_line() + geom_point() +
+    facet_wrap(~variable, scales = "free_x") +
+    labs(title = "Rating promedio predicho al variar una variable",
+         x = NULL, y = "Rating predicho (promedio)", color = NULL)
+}
+```
+
+### Regresión múltiple
+
+```{r}
+#| label: p2-mod-lm-ajuste
+modelo_lm2 <- ajustar_lm(datos_train)
+
+s_lm <- summary(modelo_lm2)
+tibble(coeficientes = length(coef(modelo_lm2)),
+       sin_estimar  = sum(is.na(coef(modelo_lm2))),
+       R2           = s_lm$r.squared,
+       R2_ajustado  = s_lm$adj.r.squared,
+       sigma        = s_lm$sigma,
+       p_valor_F    = pf(s_lm$fstatistic[1], s_lm$fstatistic[2],
+                         s_lm$fstatistic[3], lower.tail = FALSE))
+```
+
+```{r}
+#| label: p2-mod-lm-coef
+coefs_lm <- coef(s_lm) |>
+  as.data.frame() |>
+  rownames_to_column("termino") |>
+  as_tibble() |>
+  rename(estimado = Estimate, error = `Std. Error`, t = `t value`, p = `Pr(>|t|)`)
+
+# Los 15 términos con mayor |t|
+coefs_lm |>
+  filter(termino != "(Intercept)") |>
+  slice_max(abs(t), n = 15) |>
+  mutate(across(c(estimado, error, t), \(x) round(x, 4)), p = signif(p, 3))
+
+# Cuántos términos son significativos al 5 %
+coefs_lm |> filter(termino != "(Intercept)") |>
+  summarise(significativos = sum(p < 0.05), total = n())
+```
+
+```{r}
+#| label: p2-mod-lm-graf-coef
+#| fig-height: 6
+coefs_lm |>
+  filter(termino != "(Intercept)") |>
+  slice_max(abs(t), n = 20) |>
+  ggplot(aes(estimado, reorder(termino, estimado))) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = estimado - 1.96 * error, xmax = estimado + 1.96 * error)) +
+  labs(title = "Regresión múltiple: 20 términos con mayor |t| (IC 95 %)",
+       subtitle = "Los indicadores 0/1 están en puntos de rating; anio_z y sugerencias tienen otras escalas",
+       x = "Coeficiente estimado", y = NULL)
+```
+
+```{r}
+#| label: p2-mod-lm-anio
+# Efecto del año implícito en anio_z y anio_z2, relativo al año 2013 (la mediana)
+b <- coef(modelo_lm2)
+efecto_anio <- function(a) {
+  z <- (a - fe_par$media_anio) / fe_par$sd_anio
+  b["anio_z"] * z + b["anio_z2"] * z^2
+}
+
+tibble(anio = 1985:2025) |>
+  mutate(efecto = efecto_anio(anio) - efecto_anio(2013)) |>
+  ggplot(aes(anio, efecto)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_line(color = "steelblue", linewidth = 1) +
+  labs(title = "Regresión múltiple: efecto del año de lanzamiento (frente a 2013)",
+       x = "Año", y = "Cambio en rating esperado")
+```
+
+```{r}
+#| label: p2-mod-lm-diag
+# Residuos frente a ajustados (linealidad, varianza) y normalidad de los residuos
+par(mfrow = c(1, 2))
+plot(modelo_lm2, which = 1:2)
+par(mfrow = c(1, 1))
+```
+
+```{r}
+#| label: p2-mod-lm-resultados
+fit_lm_tr <- predecir_lm(modelo_lm2, datos_train)
+oof_lm_tr <- oof_pred(ajustar_lm, predecir_lm)
+
+m_lm <- bind_rows(
+  metricas_tr(datos_train$rating, fit_lm_tr, "Regresión múltiple", "ajuste en train"),
+  metricas_tr(datos_train$rating, oof_lm_tr, "Regresión múltiple", "fuera de pliegue")
+)
+m_lm
+
+tabla_clases(datos_train$rating, oof_lm_tr)
+```
+
+```{r}
+#| label: p2-mod-lm-graf
+graf_obs_pred(datos_train$rating, oof_lm_tr, "Regresión múltiple: observado vs. predicho")
+graf_dens(datos_train$rating, oof_lm_tr, "Regresión múltiple: distribución del rating")
+```
+
+**Cómo leer estos resultados:**
+
+- **R² y R² ajustado:** qué fracción de la variabilidad de `rating` explica el modelo en `train2`. Una diferencia grande entre R² y R² ajustado indica que muchas columnas no aportan.
+- **Coeficientes:** los de mayor |t| muestran qué indicadores (plataformas, géneros, editores) se asocian más con el rating, manteniendo lo demás constante. Pocos términos significativos confirmarían la señal débil del EDA.
+- **Curva del año:** debería reproducir la forma del EDA (descenso y recuperación); si es casi plana, el término cuadrático no aporta.
+- **Residuos:** una curva en el gráfico de residuos frente a ajustados indica no linealidad que el modelo no capta; desviaciones en las colas del QQ indican residuos no normales (esperable por la forma de `rating`).
+- **`razon_sd`:** indica cuánto contrae el modelo sus predicciones respecto al rating real. Un valor bajo (por ejemplo, 0.3) significa predicciones concentradas cerca de la media.
+
+**Hipótesis para `test2`:** (a) el RMSE de prueba debería parecerse al RMSE fuera de pliegue (≈ `r sprintf("%.3f", m_lm$RMSE[2])`), no al de ajuste (≈ `r sprintf("%.3f", m_lm$RMSE[1])`); (b) la contracción del gráfico observado vs. predicho se repetirá: el 90 % central de las predicciones caerá en el rango (`r sprintf("%.2f", quantile(oof_lm_tr, 0.05))`, `r sprintf("%.2f", quantile(oof_lm_tr, 0.95))`); (c) al clasificar en terciles, la proporción predicha por clase (tabla anterior) indica cuántos juegos se mandarán a "Medio".
+
+### kNN
+
+```{r}
+#| label: p2-mod-knn-ajuste
+modelo_knn2 <- ajustar_knn(datos_train)
+
+tibble(k = hp$k,
+       columnas_predictoras = ncol(datos_train) - 1,
+       juegos_en_entrenamiento = nrow(datos_train))
+```
+
+El kNN no tiene coeficientes ni reglas. Para interpretarlo se revisa su hiperparámetro y si la distancia entre juegos tiene sentido con tantas columnas.
+
+```{r}
+#| label: p2-mod-knn-curva
+# RMSE de validación cruzada por k (del ajuste de hiperparámetros)
+modelo_knn_hp$results |>
+  ggplot(aes(k, RMSE)) +
+  geom_ribbon(aes(ymin = RMSE - RMSESD, ymax = RMSE + RMSESD), alpha = 0.2) +
+  geom_line() + geom_point() +
+  geom_vline(xintercept = hp$k, linetype = "dashed", color = "firebrick") +
+  geom_hline(yintercept = rmse_base_cv, linetype = "dotted") +
+  labs(title = "kNN: RMSE de validación cruzada según k",
+       subtitle = "Banda: ± desviación estándar entre pliegues. Punteada horizontal: línea base",
+       x = "Número de vecinos (k)", y = "RMSE")
+```
+
+```{r}
+#| label: p2-mod-knn-distancias
+# ¿Las distancias distinguen a los juegos parecidos de los distintos?
+set.seed(123)
+idx_d <- sample(nrow(datos_train), 500)
+x_esc <- predict(modelo_knn2$pp, select(datos_train, -rating))[idx_d, ]
+d_par <- as.numeric(dist(x_esc))
+
+tibble(media_distancia = mean(d_par), sd_distancia = sd(d_par),
+       cv_distancia = sd(d_par) / mean(d_par),
+       min_sobre_media = min(d_par) / mean(d_par))
+
+ggplot(tibble(d = d_par), aes(d)) +
+  geom_histogram(bins = 40, fill = "steelblue", color = "white") +
+  labs(title = "kNN: distancias entre pares de juegos (muestra de 500)",
+       x = "Distancia en el espacio escalado", y = "Pares")
+```
+
+```{r}
+#| label: p2-mod-knn-resultados
+fit_knn_tr <- predecir_knn(modelo_knn2, datos_train)   # incluye al propio juego como vecino
+oof_knn_tr <- oof_pred(ajustar_knn, predecir_knn)
+
+m_knn <- bind_rows(
+  metricas_tr(datos_train$rating, fit_knn_tr, "kNN", "ajuste en train"),
+  metricas_tr(datos_train$rating, oof_knn_tr, "kNN", "fuera de pliegue")
+)
+m_knn
+
+tabla_clases(datos_train$rating, oof_knn_tr)
+```
+
+```{r}
+#| label: p2-mod-knn-graf
+graf_obs_pred(datos_train$rating, oof_knn_tr, "kNN: observado vs. predicho")
+graf_dens(datos_train$rating, oof_knn_tr, "kNN: distribución del rating")
+```
+
+**Cómo leer estos resultados:**
+
+- **Curva de `k`:** una curva casi plana alrededor del mínimo indica que muchos valores de `k` rinden igual; un mínimo en el extremo derecho indica que el modelo prefiere promediar casi todo el entrenamiento (predice cerca de la media).
+- **Distancias:** un coeficiente de variación bajo (distancias casi iguales entre todos los pares) y un mínimo cercano a la media indican la maldición de la dimensionalidad: los "vecinos más cercanos" no son mucho más parecidos que cualquier otro juego.
+- **Ajuste en train frente a fuera de pliegue:** en el kNN el ajuste en train es optimista por construcción (el juego es su propio vecino), así que la comparación relevante es la de la fila fuera de pliegue.
+
+**Hipótesis para `test2`:** (a) el RMSE de prueba ≈ RMSE fuera de pliegue (`r sprintf("%.3f", m_knn$RMSE[2])`); (b) con `k` = `r hp$k`, las predicciones estarán muy contraídas (`razon_sd` = `r sprintf("%.2f", m_knn$razon_sd[2])`), por lo que casi no habrá predicciones en los extremos; (c) si el coeficiente de variación de las distancias es bajo, no se espera que el kNN supere a la línea base por mucho.
+
+### Árbol de regresión
+
+```{r}
+#| label: p2-mod-tree-ajuste
+set.seed(123)
+modelo_tree2 <- ajustar_tree(datos_train, xval = 10)   # xval interno solo para mostrar la tabla cp
+
+hojas <- as_tibble(modelo_tree2$frame) |> filter(var == "<leaf>")
+
+tibble(cp = hp$cp,
+       hojas = nrow(hojas),
+       nodos = nrow(modelo_tree2$frame),
+       variables_usadas = length(setdiff(unique(as.character(modelo_tree2$frame$var)),
+                                         "<leaf>")))
+
+printcp(modelo_tree2)
+```
+
+```{r}
+#| label: p2-mod-tree-grafica
+#| fig-width: 14
+#| fig-height: 9
+# Acorta las etiquetas largas de los cortes
+recortar <- function(x, labs, digits, varlen, faclen) {
+  ifelse(nchar(labs) > 18, paste0(substr(labs, 1, 18), "..."), labs)
+}
+
+if (nrow(modelo_tree2$frame) > 1) {
+  rpart.plot(modelo_tree2, type = 4, extra = 101, box.palette = "GnBu",
+             split.fun = recortar, faclen = 0, cex = 0.6)
+} else {
+  message("El árbol quedó reducido a un solo nodo: el cp elegido es demasiado alto.")
+}
+```
+
+Cada nodo muestra el `rating` promedio de los juegos de `train2` que llegan a él, el número de juegos y el porcentaje. Los indicadores se leen como `variable < 0.5` (rama izquierda = el juego **no** tiene ese valor).
+
+```{r}
+#| label: p2-mod-tree-importancia
+imp <- modelo_tree2$variable.importance
+
+if (!is.null(imp)) {
+  tibble(variable = names(imp), importancia = as.numeric(imp)) |>
+    slice_max(importancia, n = 15) |>
+    ggplot(aes(importancia, reorder(variable, importancia))) +
+    geom_col(fill = "steelblue") +
+    labs(title = "Árbol: 15 variables más importantes",
+         x = "Importancia (reducción de error)", y = NULL)
+}
+```
+
+```{r}
+#| label: p2-mod-tree-hojas
+# Cada hoja es un valor posible de predicción
+hojas |>
+  transmute(rating_hoja = round(yval, 3), juegos = n,
+            pct_train = round(100 * n / nrow(datos_train), 1)) |>
+  arrange(desc(juegos))
+
+# Rango de predicciones posibles
+range(hojas$yval)
+```
+
+```{r}
+#| label: p2-mod-tree-resultados
+fit_tree_tr <- predecir_tree(modelo_tree2, datos_train)
+oof_tree_tr <- oof_pred(\(tr) ajustar_tree(tr), predecir_tree)
+
+m_tree <- bind_rows(
+  metricas_tr(datos_train$rating, fit_tree_tr, "Árbol de regresión", "ajuste en train"),
+  metricas_tr(datos_train$rating, oof_tree_tr, "Árbol de regresión", "fuera de pliegue")
+)
+m_tree
+
+c(valores_distintos_ajuste = length(unique(round(fit_tree_tr, 6))),
+  valores_distintos_oof    = length(unique(round(oof_tree_tr, 6))))
+
+tabla_clases(datos_train$rating, oof_tree_tr)
+```
+
+```{r}
+#| label: p2-mod-tree-graf
+graf_obs_pred(datos_train$rating, oof_tree_tr, "Árbol: observado vs. predicho")
+graf_dens(datos_train$rating, oof_tree_tr, "Árbol: distribución del rating")
+```
+
+**Cómo leer estos resultados:**
+
+- **Gráfico del árbol:** el primer corte es la variable que más reduce el error; las ramas más grandes (más % de juegos) describen los perfiles más comunes. Hojas con pocos juegos tienen promedios poco estables.
+- **Importancia:** muestra qué variables sostienen al árbol; compárala con los coeficientes de la regresión múltiple para ver si ambos coinciden en qué importa.
+- **Tabla de hojas:** el árbol solo puede predecir tantos valores distintos como hojas tiene. Con pocas hojas, su gráfico de observado vs. predicho se verá como columnas verticales.
+- **Cortes de clase:** si el promedio de una hoja grande queda muy cerca de 3.80 o 4.08 (los cortes en terciles), un cambio mínimo moverá a cientos de juegos de clase.
+
+**Hipótesis para `test2`:** (a) el RMSE de prueba ≈ RMSE fuera de pliegue (`r sprintf("%.3f", m_tree$RMSE[2])`), y la brecha entre ajuste y fuera de pliegue (`r sprintf("%.3f", m_tree$RMSE[2] - m_tree$RMSE[1])`) indica cuánto sobreajusta; (b) las predicciones de prueba solo tomarán los `r nrow(hojas)` valores de las hojas, con el rango (`r sprintf("%.2f", min(hojas$yval))`, `r sprintf("%.2f", max(hojas$yval))`); (c) la distribución por clases de prueba se parecerá a la tabla de arriba.
+
+### SVM de regresión
+
+```{r}
+#| label: p2-mod-svm-ajuste
+tiempo_svm_final <- system.time(modelo_svm2 <- ajustar_svm(datos_train))
+tiempo_svm_final["elapsed"]
+
+tibble(cost = hp$cost, gamma = hp$gamma, epsilon = hp$epsilon,
+       vectores_soporte = modelo_svm2$tot.nSV,
+       pct_de_train = round(100 * modelo_svm2$tot.nSV / nrow(datos_train), 1))
+```
+
+El SVM tampoco tiene coeficientes interpretables. El porcentaje de vectores de soporte indica qué tan "pegado" a los datos está: cuanto más alto, más complejo el ajuste (con señal débil es normal que sea alto, porque casi ningún juego queda dentro del margen `epsilon`).
+
+```{r}
+#| label: p2-mod-svm-resultados
+fit_svm_tr <- predecir_svm(modelo_svm2, datos_train)
+oof_svm_tr <- oof_pred(ajustar_svm, predecir_svm)
+
+m_svm <- bind_rows(
+  metricas_tr(datos_train$rating, fit_svm_tr, "SVM", "ajuste en train"),
+  metricas_tr(datos_train$rating, oof_svm_tr, "SVM", "fuera de pliegue")
+)
+m_svm
+
+tabla_clases(datos_train$rating, oof_svm_tr)
+
+# Sesgo: promedio predicho frente a promedio observado
+c(media_obs = mean(datos_train$rating), media_oof = mean(oof_svm_tr))
+```
+
+```{r}
+#| label: p2-mod-svm-graf
+graf_obs_pred(datos_train$rating, oof_svm_tr, "SVM: observado vs. predicho")
+graf_dens(datos_train$rating, oof_svm_tr, "SVM: distribución del rating")
+```
+
+**Cómo leer estos resultados:**
+
+- **Vectores de soporte:** un porcentaje cercano al 100 % significa que casi todos los juegos definen el modelo.
+- **Brecha ajuste/OOF:** el SVM radial puede ajustar muy bien el entrenamiento y generalizar poco; la brecha lo muestra.
+- **Sesgo:** en la parte 1 el SVM tuvo un promedio de predicciones algo mayor al observado; aquí se puede comparar la media predicha con la observada.
+
+**Hipótesis para `test2`:** (a) el RMSE de prueba ≈ RMSE fuera de pliegue (`r sprintf("%.3f", m_svm$RMSE[2])`); (b) con `razon_sd` = `r sprintf("%.2f", m_svm$razon_sd[2])`, el 90 % central de las predicciones estará entre `r sprintf("%.2f", quantile(oof_svm_tr, 0.05))` y `r sprintf("%.2f", quantile(oof_svm_tr, 0.95))`; (c) si la clase "Medio" concentra la mayor parte de las predicciones (ver tabla), el SVM clasificará mal los extremos aunque su error de regresión sea parecido al de los demás.
+
+### Comparación de los cuatro modelos (solo con `train2`)
+
+```{r}
+#| label: p2-mod-resumen
+resumen_modelado <- bind_rows(m_lm, m_knn, m_tree, m_svm) |>
+  mutate(across(c(RMSE, MAE, R2, sd_pred, razon_sd), \(x) round(x, 4)))
+
+# Solo fuera de pliegue (la comparable con juegos nuevos), con la línea base
+resumen_modelado |>
+  filter(tipo == "fuera de pliegue") |>
+  mutate(mejora_vs_base_pct = round(100 * (1 - RMSE / rmse_base_cv), 2)) |>
+  arrange(RMSE)
+
+# Brecha entre ajuste y fuera de pliegue (indicador de sobreajuste)
+resumen_modelado |>
+  select(modelo, tipo, RMSE) |>
+  pivot_wider(names_from = tipo, values_from = RMSE) |>
+  mutate(brecha = `fuera de pliegue` - `ajuste en train`)
+
+rmse_base_cv
+```
+
+```{r}
+#| label: p2-mod-pd-todos
+#| fig-height: 5
+# Curvas de efecto de los cuatro modelos (puede tardar algo por el kNN y el SVM)
+pd_todos <- bind_rows(
+  pd_curvas(modelo_lm2,   predecir_lm,   "Regresión múltiple"),
+  pd_curvas(modelo_knn2,  predecir_knn,  "kNN"),
+  pd_curvas(modelo_tree2, predecir_tree, "Árbol"),
+  pd_curvas(modelo_svm2,  predecir_svm,  "SVM")
+)
+
+graf_pd(pd_todos)
+```
+
+```{r}
+#| label: p2-mod-pd-obs
+# Rating observado según la misma variable, como referencia
+datos_train |>
+  mutate(anio = fe_par$media_anio + anio_z * fe_par$sd_anio,
+         grupo_anio = cut(anio, c(-Inf, 1999, 2004, 2009, 2014, 2019, Inf),
+                          labels = c("≤1999", "2000-04", "2005-09", "2010-14",
+                                     "2015-19", "2020+"))) |>
+  group_by(grupo_anio) |>
+  summarise(juegos = n(), rating_medio = round(mean(rating), 3))
+```
+
+**Cómo usar esta comparación para formular hipótesis sobre `test2`:**
+
+1. **Error esperado:** el RMSE fuera de pliegue de cada modelo es la mejor estimación, usando solo `train2`, de su RMSE en prueba. Si dos modelos difieren en milésimas, no se debe esperar un orden estable en prueba.
+2. **Contracción:** los modelos con `razon_sd` baja casi nunca predecirán valores extremos; conviene anticipar que en clasificación por terciles casi todo irá a "Medio".
+3. **Coincidencia entre modelos:** si las curvas de efecto de los cuatro modelos apuntan en la misma dirección (por ejemplo, un mayor rating esperado para editores con más experiencia), esa señal probablemente sea real; si cada modelo cuenta algo distinto, es más probable que sea ruido.
+4. **Sobreajuste:** una brecha grande entre ajuste y fuera de pliegue (típica del SVM y del árbol con `cp` bajo) anticipa que el RMSE de prueba estará más cerca del fuera de pliegue.
+5. **Diferencia con la parte 1:** estos resultados no se pueden comparar todavía con los de la parte 1, porque allí el split y los pliegues eran otros (ver el recordatorio pendiente en la sección de evaluación).
+
+### Decisiones y limitaciones
+
+- **Las curvas de efecto usan 300 juegos y 8 valores por variable** para que el kNN y el SVM no tarden demasiado. Son una guía, no una medida exacta.
+- **El OOF vuelve a ajustar cada modelo 10 veces** con los hiperparámetros ya elegidos. El SVM es el más lento (conviene `#| cache: true` en esos chunks).
+- **Los hiperparámetros se eligieron con estos mismos pliegues**, así que el RMSE fuera de pliegue es ligeramente optimista; la medida definitiva es la del conjunto de prueba.
+- **Árbol:** el `xval = 10` interno de `rpart` solo sirve para mostrar la tabla `cp`; usa pliegues aleatorios distintos a los de `ctrl2`.
+
+
+## Prueba de los modelos con el conjunto de test
+
+En esta sección los cuatro modelos finales (ajustados **solo con `train2`**) predicen el `rating` de los juegos de `test2`. Es el paso previo a la evaluación: aquí se generan las predicciones y se estudia **cómo se comporta cada modelo con los datos nuevos**; en la sección siguiente se calculan los errores y se comparan los modelos.
+
+Reglas de esta sección:
+
+- `test2` se usa **solo para predecir**. No se reajusta ningún modelo, no se vuelve a elegir ningún hiperparámetro ni variable, y no se recalculan imputaciones, escalados ni vocabularios con esos datos.
+- Las transformaciones de `test_fe` ya se hicieron con los parámetros de `train2` (`fe_par`), y el escalado del kNN usa el `preProcess` aprendido en entrenamiento.
+- Nada de lo que se vea aquí debe llevar a cambiar los modelos: si se cambiara algo mirando `test2`, el conjunto de prueba dejaría de ser independiente.
+
+Cada modelo tiene su subsección con cuatro partes: **código** (predicción y cálculos propios del modelo), **resultados** (tablas), **gráficas** y **discusión e interpretación**. Las discusiones están escritas como preguntas guiadas con lecturas condicionales (si ocurre A, significa B), y las cifras de referencia de entrenamiento se calculan en línea a partir de los resultados.
+
+### Preparación
+
+#### Verificación de los datos de entrada
+
+```{r}
+#| label: p2-test-verif-entrada
+# Mismas columnas, mismo orden y sin faltantes
+identical(names(train_fe), names(test_fe))
+identical(names(datos_test), names(datos_train))
+c(filas_test = nrow(test_fe), na_test = sum(is.na(test_fe)))
+```
+
+```{r}
+#| label: p2-test-rangos
+# ¿Hay juegos de test con valores fuera del rango visto en entrenamiento?
+vars_num <- intersect(c("anio_z", "sugerencias", "exper_pub", "exper_dev",
+                        "n_plataformas", "n_generos", "n_publishers", "n_developers"),
+                      names(train_fe))
+
+tibble(variable = vars_num) |>
+  mutate(
+    min_train = map_dbl(variable, \(v) min(train_fe[[v]])),
+    max_train = map_dbl(variable, \(v) max(train_fe[[v]])),
+    min_test  = map_dbl(variable, \(v) min(test_fe[[v]])),
+    max_test  = map_dbl(variable, \(v) max(test_fe[[v]])),
+    pct_test_fuera = map_dbl(variable, \(v)
+      round(100 * mean(test_fe[[v]] < min(train_fe[[v]]) |
+                       test_fe[[v]] > max(train_fe[[v]])), 2))
+  )
+```
+
+```{r}
+#| label: p2-test-prevalencia
+# Los indicadores 0/1 deben tener frecuencias parecidas en train y test
+ind <- names(train_fe)[map_lgl(train_fe, \(x) all(x %in% c(0, 1)))]
+
+tibble(indicador = ind,
+       train = colMeans(train_fe[ind]),
+       test  = colMeans(test_fe[ind])) |>
+  mutate(diferencia = test - train) |>
+  slice_max(abs(diferencia), n = 8) |>
+  mutate(across(c(train, test, diferencia), \(x) round(x, 4)))
+```
+
+Resultado esperado: sin NA, columnas idénticas y diferencias de prevalencia de unas pocas centésimas como máximo. Un porcentaje alto de juegos fuera de rango en alguna variable indicaría que los modelos extrapolarán en esa dirección.
+
+#### Funciones auxiliares
+
+```{r}
+#| label: p2-test-aux
+resumen_pred <- function(x, modelo, conjunto) {
+  tibble(modelo = modelo, conjunto = conjunto,
+         min = min(x), q25 = quantile(x, .25), mediana = median(x),
+         media = mean(x), q75 = quantile(x, .75), max = max(x), sd = sd(x))
+}
+
+graf_dens_te <- function(oof, test, titulo) {
+  bind_rows(tibble(valor = oof,  conjunto = "train (fuera de pliegue)"),
+            tibble(valor = test, conjunto = "test")) |>
+    ggplot(aes(valor, fill = conjunto)) +
+    geom_density(alpha = 0.4) +
+    labs(title = titulo, x = "Rating predicho", y = "Densidad", fill = NULL)
+}
+```
+
+### Modelo 1: Regresión múltiple
+
+#### Código
+
+```{r}
+#| label: p2-test-lm-codigo
+# El modelo no debe tener coeficientes sin estimar (si los hubiera, las predicciones serían poco fiables)
+c(rango = modelo_lm2$rank, coeficientes = length(coef(modelo_lm2)))
+
+pred_lm_te <- as.numeric(predecir_lm(modelo_lm2, datos_test))
+
+# Apalancamiento: qué tan "inusual" es cada juego de test respecto a los de entrenamiento.
+# Un valor alto significa que la predicción depende de una zona poco cubierta por train2.
+stopifnot(identical(modelo_lm2$qr$pivot, seq_along(coef(modelo_lm2))))
+
+XtX_inv <- chol2inv(qr.R(modelo_lm2$qr))   # (X'X)^-1
+X_te    <- model.matrix(delete.response(terms(modelo_lm2)), data = datos_test)
+h_te    <- rowSums((X_te %*% XtX_inv) * X_te)
+h_tr    <- hatvalues(modelo_lm2)
+
+p_lm <- length(coef(modelo_lm2))
+umbral_h <- 2 * p_lm / nrow(datos_train)   # umbral habitual de apalancamiento alto
+
+# Aporte de cada grupo de variables a la predicción (suma de coeficiente × valor)
+b <- coef(modelo_lm2)
+contrib_grupos <- function(d) {
+  as_tibble(lapply(grupos_fe, \(cols) as.numeric(as.matrix(d[, cols]) %*% b[cols])))
+}
+c_tr <- contrib_grupos(datos_train)
+c_te <- contrib_grupos(datos_test)
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-test-lm-resultados
+bind_rows(
+  resumen_pred(oof_lm_tr,  "Regresión múltiple", "train (fuera de pliegue)"),
+  resumen_pred(pred_lm_te, "Regresión múltiple", "test")
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+# Apalancamiento en train y en test
+tibble(
+  conjunto            = c("train", "test"),
+  mediana             = c(median(h_tr), median(h_te)),
+  percentil_95        = c(quantile(h_tr, .95), quantile(h_te, .95)),
+  maximo              = c(max(h_tr), max(h_te)),
+  pct_sobre_umbral    = c(100 * mean(h_tr > umbral_h), 100 * mean(h_te > umbral_h)),
+  pct_sobre_max_train = c(0, 100 * mean(h_te > max(h_tr)))
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 4)))
+```
+
+```{r}
+#| label: p2-test-lm-grupos
+# Variabilidad (desviación estándar) del aporte de cada grupo a la predicción
+bind_rows(train = summarise(c_tr, across(everything(), sd)),
+          test  = summarise(c_te, across(everything(), sd)),
+          .id = "conjunto") |>
+  pivot_longer(-conjunto, names_to = "grupo", values_to = "sd_aporte") |>
+  pivot_wider(names_from = conjunto, values_from = sd_aporte) |>
+  mutate(across(c(train, test), \(x) round(x, 4))) |>
+  arrange(desc(train))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-test-lm-graf-dens
+graf_dens_te(oof_lm_tr, pred_lm_te, "Regresión múltiple: predicciones en train (fuera de pliegue) y test")
+```
+
+```{r}
+#| label: p2-test-lm-graf-h
+bind_rows(tibble(h = h_tr, conjunto = "train"),
+          tibble(h = h_te, conjunto = "test")) |>
+  ggplot(aes(h, fill = conjunto)) +
+  geom_density(alpha = 0.4) +
+  geom_vline(xintercept = umbral_h, linetype = "dashed") +
+  scale_x_log10() +
+  labs(title = "Regresión múltiple: apalancamiento de los juegos",
+       subtitle = "Línea punteada: umbral 2p/n",
+       x = "Apalancamiento (escala logarítmica)", y = "Densidad", fill = NULL)
+```
+
+```{r}
+#| label: p2-test-lm-graf-grupos
+bind_rows(train = summarise(c_tr, across(everything(), sd)),
+          test  = summarise(c_te, across(everything(), sd)),
+          .id = "conjunto") |>
+  pivot_longer(-conjunto, names_to = "grupo", values_to = "sd_aporte") |>
+  ggplot(aes(sd_aporte, reorder(grupo, sd_aporte), fill = conjunto)) +
+  geom_col(position = "dodge") +
+  labs(title = "Regresión múltiple: qué grupo de variables mueve más las predicciones",
+       x = "Desviación estándar del aporte a la predicción", y = NULL, fill = NULL)
+```
+
+#### Discusión e interpretación
+
+- **¿Las predicciones de test se parecen a las de entrenamiento?** Compara media y desviación estándar en la primera tabla. Si coinciden (diferencias de pocas milésimas), el modelo trata a los juegos nuevos como a los de entrenamiento. Una media o una dispersión distintas indicarían que los juegos de test tienen otro perfil de variables.
+- **¿Hay extrapolación?** Si el porcentaje de juegos de test por encima del umbral de apalancamiento es parecido al de train (≈ `r sprintf("%.1f", 100 * mean(h_tr > umbral_h))` %), la regresión no extrapola de forma especial. Un porcentaje claramente mayor (o juegos por encima del máximo de train) señala predicciones menos fiables en esos juegos.
+- **¿Qué mueve las predicciones?** El grupo con mayor desviación estándar de aporte es el que más diferencia a unos juegos de otros según el modelo. Si es el de editores o desarrolladores, la predicción de un juego depende sobre todo de quién lo publica; los juegos de test con editores no vistos en entrenamiento caerán en `pub_otro` y el modelo los tratará como el promedio.
+- **Hipótesis para la evaluación:** el error de test debería parecerse al fuera de pliegue (≈ `r sprintf("%.3f", m_lm$RMSE[2])`). Con `razon_sd` = `r sprintf("%.2f", m_lm$razon_sd[2])` en entrenamiento, se espera que las predicciones de test estén muy concentradas alrededor de `r sprintf("%.2f", mean(oof_lm_tr))`, sin predecir valores extremos.
+
+### Modelo 2: kNN
+
+#### Código
+
+```{r}
+#| label: p2-test-knn-codigo
+pred_knn_te <- as.numeric(predecir_knn(modelo_knn2, datos_test))
+
+# Distancia media a los k vecinos más cercanos de train2 (en el espacio escalado del modelo).
+# Si los juegos de test están más lejos de sus vecinos que los de train de los suyos,
+# los "vecinos" son menos parecidos y la predicción es menos fiable.
+x_tr <- as.matrix(predict(modelo_knn2$pp, select(datos_train, -rating)))
+x_te <- as.matrix(predict(modelo_knn2$pp, select(datos_test,  -rating)))
+
+dist_vecinos <- function(a, b, k, propio = NULL) {
+  bloques <- split(seq_len(nrow(a)), ceiling(seq_len(nrow(a)) / 500))
+  unlist(lapply(bloques, \(i) {
+    ai <- a[i, , drop = FALSE]
+    d2 <- outer(rowSums(ai^2), rowSums(b^2), "+") - 2 * ai %*% t(b)
+    d2[d2 < 0] <- 0
+    if (!is.null(propio)) d2[cbind(seq_along(i), propio[i])] <- Inf   # excluye al propio juego
+    apply(d2, 1, \(r) mean(sqrt(sort(r, partial = hp$k)[seq_len(hp$k)])))
+  }), use.names = FALSE)
+}
+
+set.seed(123)
+idx_s <- sample(nrow(x_tr), 500)                      # muestra de train para comparar
+dist_vec_tr <- dist_vecinos(x_tr[idx_s, , drop = FALSE], x_tr, hp$k, propio = idx_s)
+dist_vec_te <- dist_vecinos(x_te, x_tr, hp$k)
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-test-knn-resultados
+bind_rows(
+  resumen_pred(oof_knn_tr,  "kNN", "train (fuera de pliegue)"),
+  resumen_pred(pred_knn_te, "kNN", "test")
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+# Distancia media a los k vecinos
+tibble(
+  conjunto  = c("train (muestra de 500, sin el propio juego)", "test"),
+  media     = c(mean(dist_vec_tr), mean(dist_vec_te)),
+  mediana   = c(median(dist_vec_tr), median(dist_vec_te)),
+  percentil_95 = c(quantile(dist_vec_tr, .95), quantile(dist_vec_te, .95))
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+c(k = hp$k, razon_media_distancias = mean(dist_vec_te) / mean(dist_vec_tr))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-test-knn-graf-dens
+graf_dens_te(oof_knn_tr, pred_knn_te, "kNN: predicciones en train (fuera de pliegue) y test")
+```
+
+```{r}
+#| label: p2-test-knn-graf-dist
+bind_rows(tibble(d = dist_vec_tr, conjunto = "train (muestra)"),
+          tibble(d = dist_vec_te, conjunto = "test")) |>
+  ggplot(aes(d, fill = conjunto)) +
+  geom_density(alpha = 0.4) +
+  labs(title = "kNN: distancia media a los k vecinos más cercanos",
+       x = "Distancia (espacio escalado)", y = "Densidad", fill = NULL)
+```
+
+#### Discusión e interpretación
+
+- **¿Los juegos de test tienen vecinos tan cercanos como los de train?** Si la razón de distancias medias es ≈ 1 y las dos curvas se superponen, los juegos de test están igual de "cubiertos" por el entrenamiento. Una razón claramente mayor que 1 indica juegos más aislados y, por tanto, predicciones menos fiables.
+- **¿Qué tan contraídas están las predicciones?** Con `k` = `r hp$k` cada predicción es el promedio del rating de `r hp$k` juegos, así que se espera una dispersión de predicciones mucho menor que la del rating real (compara la `sd` de la tabla con la del rating en `train2`).
+- **¿Los vecinos son realmente parecidos?** Recuerda el resultado de distancias de la sección de modelado: si el coeficiente de variación de las distancias era bajo, los vecinos casi no se distinguen del resto y el kNN se comporta como un promedio general.
+- **Hipótesis para la evaluación:** el error de test ≈ error fuera de pliegue (`r sprintf("%.3f", m_knn$RMSE[2])`). Si la razón de distancias es ≈ 1, se esperan errores parecidos; si es mayor, un error algo mayor que el de validación.
+
+### Modelo 3: Árbol de regresión
+
+#### Código
+
+```{r}
+#| label: p2-test-tree-codigo
+pred_tree_te <- as.numeric(predecir_tree(modelo_tree2, datos_test))
+
+# Cada hoja es un valor de predicción: se compara qué fracción de juegos cae en cada hoja
+hojas_tr <- tibble(rating_hoja = round(fit_tree_tr, 6)) |> count(rating_hoja, name = "n_train")
+hojas_te <- tibble(rating_hoja = round(pred_tree_te, 6)) |> count(rating_hoja, name = "n_test")
+
+tabla_hojas <- full_join(hojas_tr, hojas_te, by = "rating_hoja") |>
+  mutate(across(starts_with("n_"), \(x) replace_na(x, 0)),
+         pct_train = 100 * n_train / sum(n_train),
+         pct_test  = 100 * n_test  / sum(n_test),
+         diferencia = pct_test - pct_train) |>
+  arrange(desc(pct_train))
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-test-tree-resultados
+bind_rows(
+  resumen_pred(oof_tree_tr,  "Árbol", "train (fuera de pliegue)"),
+  resumen_pred(pred_tree_te, "Árbol", "test")
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+# Valores distintos que puede dar el árbol (uno por hoja)
+c(hojas_train = nrow(hojas_tr), hojas_usadas_en_test = nrow(hojas_te))
+
+tabla_hojas |>
+  mutate(across(c(pct_train, pct_test, diferencia), \(x) round(x, 2)))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-test-tree-graf-hojas
+#| fig-height: 6
+tabla_hojas |>
+  select(rating_hoja, train = pct_train, test = pct_test) |>
+  pivot_longer(c(train, test), names_to = "conjunto", values_to = "pct") |>
+  ggplot(aes(factor(rating_hoja), pct, fill = conjunto)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(title = "Árbol: porcentaje de juegos en cada hoja (train vs. test)",
+       subtitle = "Cada hoja se identifica por el rating que predice",
+       x = "Rating predicho por la hoja", y = "% de juegos", fill = NULL)
+```
+
+```{r}
+#| label: p2-test-tree-graf-dens
+graf_dens_te(oof_tree_tr, pred_tree_te, "Árbol: predicciones en train (fuera de pliegue) y test")
+```
+
+#### Discusión e interpretación
+
+- **¿Las hojas reciben porcentajes parecidos de train y test?** Como el split fue estratificado, se esperan diferencias pequeñas. Una hoja con una diferencia grande (la columna `diferencia`) es un perfil de juego que aparece más o menos en test que en entrenamiento.
+- **Hojas pequeñas:** las hojas con muy pocos juegos de entrenamiento tienen un promedio poco estable; si reciben juegos de test, esas predicciones serán las menos fiables.
+- **Predicciones discretas:** el árbol solo puede dar `r nrow(hojas)` valores distintos, así que su gráfica de observado vs. predicho (en la evaluación) se verá en columnas verticales, y al pasar a terciles cualquier hoja cercana a un corte puede mandar muchos juegos a una clase u otra.
+- **Hipótesis para la evaluación:** el árbol tendrá un error de test ≈ fuera de pliegue (`r sprintf("%.3f", m_tree$RMSE[2])`). Si la brecha entre ajuste y fuera de pliegue era grande, se espera que el árbol sea el modelo con peor desempeño relativo en test.
+
+### Modelo 4: SVM de regresión
+
+#### Código
+
+```{r}
+#| label: p2-test-svm-codigo
+pred_svm_te <- predecir_svm(modelo_svm2, datos_test)
+
+# Un SVM radial tiende al promedio (el intercepto) lejos de los datos de entrenamiento.
+# Se relaciona la distancia de cada juego de test a train (calculada en la sección del kNN)
+# con cuánto se aleja su predicción de la media de train.
+media_train <- mean(train2$rating)
+
+svm_vs_dist <- tibble(dist = dist_vec_te,
+                      desvio = abs(pred_svm_te - media_train))
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-test-svm-resultados
+bind_rows(
+  resumen_pred(oof_svm_tr,  "SVM", "train (fuera de pliegue)"),
+  resumen_pred(pred_svm_te, "SVM", "test")
+) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+c(media_train = media_train,
+  media_pred_test = mean(pred_svm_te),
+  vectores_soporte_pct = round(100 * modelo_svm2$tot.nSV / nrow(datos_train), 1))
+
+# Relación entre lejanía a train y desvío de la predicción respecto a la media
+cor(svm_vs_dist$dist, svm_vs_dist$desvio, method = "spearman")
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-test-svm-graf-dens
+graf_dens_te(oof_svm_tr, pred_svm_te, "SVM: predicciones en train (fuera de pliegue) y test")
+```
+
+```{r}
+#| label: p2-test-svm-graf-dist
+ggplot(svm_vs_dist, aes(dist, desvio)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "steelblue") +
+  labs(title = "SVM: distancia a train vs. desvío de la predicción respecto a la media",
+       x = "Distancia media a los k vecinos de train (espacio escalado)",
+       y = "|predicción − media de train|")
+```
+
+#### Discusión e interpretación
+
+- **Efecto de la lejanía:** una correlación negativa y una curva descendente indican que el SVM predice cerca de la media cuando el juego queda lejos de los datos de entrenamiento (comportamiento conservador). Una relación nula significa que la forma del kernel (`gamma` = `r hp$gamma`) no limita las predicciones por lejanía.
+- **Sesgo global:** compara la media de las predicciones de test con la media de `train2`; una diferencia de varias centésimas indicaría que el SVM está desplazado respecto al promedio de entrenamiento (en la parte 1 hubo una desviación hacia arriba).
+- **Complejidad:** el porcentaje de vectores de soporte indica qué tan ligado a los datos está el modelo; con un porcentaje alto, el SVM se parece a un suavizado local y puede ser más sensible a los juegos de test inusuales que los otros modelos.
+- **Hipótesis para la evaluación:** error de test ≈ fuera de pliegue (`r sprintf("%.3f", m_svm$RMSE[2])`). Si la brecha entre ajuste y fuera de pliegue era grande, se espera que el error de test esté más cerca del fuera de pliegue que del ajuste.
+
+### Comparación entre modelos
+
+#### Código
+
+```{r}
+#| label: p2-test-juntar
+resultados_test <- tibble(
+  id         = test_fe$id,
+  rating     = test_fe$rating,
+  pred_lm    = pred_lm_te,
+  pred_knn   = pred_knn_te,
+  pred_arbol = pred_tree_te,
+  pred_svm   = pred_svm_te
+)
+
+# Una predicción por juego de test, en el mismo orden, sin NA ni valores infinitos
+stopifnot(nrow(resultados_test) == nrow(test2),
+          identical(resultados_test$id, test2$id))
+
+resultados_test |>
+  summarise(across(starts_with("pred_"),
+                   list(na = \(x) sum(is.na(x)), no_finitos = \(x) sum(!is.finite(x)))))
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-test-comparacion
+# Coinciden los modelos en qué juegos tendrán rating alto
+resultados_test |>
+  select(starts_with("pred_")) |>
+  cor() |>
+  round(3)
+
+# Reparto de las predicciones por terciles (cortes de train2)
+resultados_test |>
+  pivot_longer(starts_with("pred_"), names_to = "modelo", values_to = "pred") |>
+  mutate(clase_pred = a_clase_tr(pred)) |>
+  count(modelo, clase_pred) |>
+  group_by(modelo) |>
+  mutate(pct = round(100 * n / sum(n), 1)) |>
+  ungroup() |>
+  select(-n) |>
+  pivot_wider(names_from = clase_pred, values_from = pct)
+
+cortes_tr
+```
+
+```{r}
+#| label: p2-test-desacuerdo
+# Juegos de test donde los cuatro modelos más discrepan entre sí
+resultados_test |>
+  mutate(desacuerdo = apply(select(resultados_test, starts_with("pred_")), 1, sd)) |>
+  slice_max(desacuerdo, n = 10) |>
+  left_join(select(test2, id, anio, suggestions_count, platforms, publishers), by = "id") |>
+  mutate(across(starts_with("pred_"), \(x) round(x, 3)),
+         desacuerdo = round(desacuerdo, 3),
+         platforms  = str_trunc(platforms, 25),
+         publishers = str_trunc(publishers, 25)) |>
+  select(-rating)
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-test-graf-comparacion
+bind_rows(
+  tibble(valor = pred_lm_te,   modelo = "Regresión múltiple"),
+  tibble(valor = pred_knn_te,  modelo = "kNN"),
+  tibble(valor = pred_tree_te, modelo = "Árbol"),
+  tibble(valor = pred_svm_te,  modelo = "SVM")
+) |>
+  ggplot(aes(valor, color = modelo)) +
+  geom_density(linewidth = 1) +
+  labs(title = "Distribución de las predicciones de test, por modelo",
+       x = "Rating predicho", y = "Densidad", color = NULL)
+```
+
+#### Discusión e interpretación
+
+| Hipótesis de la sección de modelado | Dónde comprobarla |
+|--------------------------|---------------------------------------------|
+| "El 90 % central de las predicciones de test caerá en el mismo rango que en entrenamiento" | Mínimo y máximo de la tabla de resumen de cada modelo |
+| "Las predicciones estarán contraídas (`razon_sd` parecida a la de entrenamiento)" | `sd` de las predicciones de test frente a la de train (fuera de pliegue) |
+| "El árbol solo toma tantos valores como hojas tiene" | Número de hojas usadas en test |
+| "Casi todo irá a la clase Medio" | Tabla de reparto por terciles |
+| "Los modelos coinciden en qué juegos tendrán rating alto" | Matriz de correlación entre predicciones |
+
+- **Acuerdo entre modelos:** correlaciones altas entre modelos muy distintos (por ejemplo, regresión y SVM) indican una señal común en los datos; correlaciones bajas indican que cada modelo capta algo diferente o que predomina el ruido.
+- **Reparto por clases:** modelos con predicciones muy contraídas mandarán a casi todos los juegos a "Medio"; esos modelos tendrán mal desempeño al clasificar los extremos, aunque su error de regresión sea parecido al de los demás.
+- **Juegos con mayor desacuerdo:** revisa si tienen algo en común (año antiguo, pocas sugerencias, editores poco frecuentes). Son los juegos donde la elección del modelo más importa.
+
+Lo que **no** se puede comprobar aún es cuánto se equivoca cada modelo: eso se calcula en la sección de evaluación.
+
+### Guardado
+
+```{r}
+#| label: p2-test-guardar
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+
+# Predicciones de test de la parte 2
+write_csv(resultados_test, here("Data", "Processed", "gaming_2025_pred_test.csv"))
+
+# Modelos finales y parámetros, para retomar la evaluación sin reajustar
+saveRDS(
+  list(lm = modelo_lm2, knn = modelo_knn2, arbol = modelo_tree2, svm = modelo_svm2,
+       hp = hp, fe_par = fe_par, cortes_tr = cortes_tr),
+  here("Data", "Processed", "modelos_finales_p2.rds")
+)
+```
+
+Con esto queda lista la entrada para la evaluación: `resultados_test` contiene el `id`, el `rating` observado y las cuatro predicciones de cada juego de `test2`.
+
+## Evaluación de los modelos
+
+Esta es la **primera parte de la evaluación**: mide cuánto se equivoca cada modelo final de la parte 2 en `test2` y qué se puede concluir **solo con los resultados actuales**. La segunda parte (pendiente) comparará estos modelos con los de la parte 1 vueltos a ajustar sobre el mismo split de `caret` y los mismos pliegues; hasta entonces no se debe atribuir ninguna mejora a la ingeniería de características ni a los hiperparámetros.
+
+Reglas de esta sección:
+
+- `test2` ya no se usa para decidir nada: los modelos, las variables y los hiperparámetros están fijos. Lo que aquí se encuentre se **reporta**, no se corrige reajustando.
+- Todos los errores usan el mismo convenio: `error = predicho − observado` (un error positivo es sobreestimar el rating).
+- La referencia es la línea base: predecir siempre la media de `train2` (RMSE de test `rmse_base2` = 0.3439).
+
+### Preparación
+
+```{r}
+#| label: p2-eval-setup
+etiq     <- c(base = "Línea base", lm = "Regresión múltiple", knn = "kNN",
+              arbol = "Árbol", svm = "SVM")
+modelos4 <- c("lm", "knn", "arbol", "svm")
+
+obs  <- resultados_test$rating
+n_te <- length(obs)
+
+pred_mat <- cbind(
+  base  = rep(mean(train2$rating), n_te),
+  lm    = resultados_test$pred_lm,
+  knn   = resultados_test$pred_knn,
+  arbol = resultados_test$pred_arbol,
+  svm   = resultados_test$pred_svm
+)
+err_mat <- pred_mat - obs
+
+# La línea base de esta sección es la misma de la sección de split
+stopifnot(all.equal(sqrt(mean(err_mat[, "base"]^2)), rmse_base2))
+```
+
+### Error de predicción en test
+
+#### Código
+
+```{r}
+#| label: p2-eval-metricas
+tabla_test <- tibble(modelo = colnames(pred_mat)) |>
+  mutate(
+    RMSE     = map_dbl(modelo, \(m) rmse(obs, pred_mat[, m])),
+    MAE      = map_dbl(modelo, \(m) mean(abs(err_mat[, m]))),
+    # R² fuera de muestra: mejora del error cuadrático frente a la línea base
+    R2_oos   = 1 - (RMSE / rmse_base2)^2,
+    spearman = map_dbl(modelo, \(m) if (m == "base") NA_real_
+                       else cor(obs, pred_mat[, m], method = "spearman")),
+    sesgo    = map_dbl(modelo, \(m) mean(err_mat[, m])),
+    mejora_vs_base_pct = 100 * (1 - RMSE / rmse_base2)
+  )
+```
+
+Los intervalos de incertidumbre se calculan con bootstrap sobre los juegos de test (2,000 remuestreos). Se usan **los mismos remuestreos para todos los modelos**, de modo que las diferencias entre modelos sean pareadas.
+
+```{r}
+#| label: p2-eval-bootstrap
+set.seed(123)
+B <- 2000
+idx_b <- matrix(sample.int(n_te, n_te * B, replace = TRUE), nrow = n_te)   # n_te x B
+
+rmse_boot <- sapply(colnames(err_mat), \(m) {
+  e2 <- err_mat[, m]^2
+  sqrt(colMeans(matrix(e2[idx_b], nrow = n_te)))
+})                                                                          # B x 5
+
+ic_rmse <- tibble(modelo = colnames(rmse_boot),
+                  ic_inf = apply(rmse_boot, 2, quantile, probs = 0.025),
+                  ic_sup = apply(rmse_boot, 2, quantile, probs = 0.975))
+
+tabla_test_ic <- left_join(tabla_test, ic_rmse, by = "modelo")
+
+# Mejora frente a la línea base, con su intervalo
+mejora_boot <- 1 - rmse_boot[, modelos4] / rmse_boot[, "base"]
+
+mejora_ic <- tibble(
+  modelo = etiq[modelos4],
+  mejora_pct = 100 * (1 - tabla_test$RMSE[match(modelos4, tabla_test$modelo)] / rmse_base2),
+  ic_inf = 100 * apply(mejora_boot, 2, quantile, probs = 0.025),
+  ic_sup = 100 * apply(mejora_boot, 2, quantile, probs = 0.975),
+  prob_mejora = apply(mejora_boot, 2, \(x) mean(x > 0))
+)
+
+# Diferencias pareadas entre modelos (RMSE de A menos RMSE de B; negativo = A es mejor)
+comparacion_pares <- map_dfr(combn(modelos4, 2, simplify = FALSE), \(p) {
+  d <- rmse_boot[, p[1]] - rmse_boot[, p[2]]
+  tibble(A = unname(etiq[p[1]]), B = unname(etiq[p[2]]),
+         dif_RMSE = rmse(obs, pred_mat[, p[1]]) - rmse(obs, pred_mat[, p[2]]),
+         ic_inf = quantile(d, 0.025), ic_sup = quantile(d, 0.975),
+         prob_A_mejor = mean(d < 0),
+         ic_excluye_0 = quantile(d, 0.025) > 0 | quantile(d, 0.975) < 0)
+})
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-resultados
+tabla_test_ic |>
+  mutate(modelo = etiq[modelo]) |>
+  select(modelo, RMSE, ic_inf, ic_sup, MAE, R2_oos, spearman, sesgo, mejora_vs_base_pct) |>
+  mutate(across(where(is.numeric), \(x) round(x, 4)))
+
+mejora_ic |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+comparacion_pares |> mutate(across(where(is.numeric), \(x) round(x, 4)))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-eval-graf-rmse
+tabla_test_ic |>
+  mutate(modelo = factor(etiq[modelo], levels = rev(unname(etiq)))) |>
+  ggplot(aes(RMSE, modelo)) +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup)) +
+  labs(title = "RMSE en test con intervalo de 95 % (bootstrap)",
+       x = "RMSE", y = NULL)
+```
+
+```{r}
+#| label: p2-eval-graf-pares
+comparacion_pares |>
+  mutate(par = paste(A, "vs.", B)) |>
+  ggplot(aes(dif_RMSE, reorder(par, dif_RMSE))) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup)) +
+  labs(title = "Diferencias de RMSE entre pares de modelos (test)",
+       subtitle = "Negativo: el primero es mejor. Si el intervalo cruza 0, la diferencia no es concluyente",
+       x = "RMSE(A) − RMSE(B)", y = NULL)
+```
+
+#### Discusión e interpretación
+
+**Resultados de test en una tabla** (referencia para todo el texto):
+
+| Modelo | RMSE | IC 95 % | MAE | R² fuera de muestra | Spearman | Mejora vs. base | Exactitud (terciles) | Kappa |
+|---|---|---|---|---|---|---|---|---|
+| Línea base | 0.344 | 0.335–0.353 | 0.281 | 0 | — | 0 % | 0.350 | — |
+| Regresión múltiple | 0.328 | 0.318–0.337 | 0.268 | 0.092 | 0.310 | 4.70 % | 0.387 | 0.088 |
+| kNN | 0.327 | 0.318–0.336 | 0.267 | 0.096 | 0.307 | 4.91 % | 0.388 | 0.089 |
+| Árbol | 0.333 | 0.323–0.342 | 0.269 | 0.065 | 0.270 | 3.29 % | 0.390 | 0.089 |
+| SVM | 0.319 | 0.310–0.329 | 0.259 | 0.138 | 0.370 | 7.17 % | 0.427 | 0.145 |
+
+La exactitud de la línea base es la de predecir siempre la clase más frecuente (0.35).
+
+- **Todos los modelos mejoran a la línea base, y no es azar.** Los intervalos de mejora excluyen 0 en los cuatro: regresión 3.2–6.2 %, kNN 3.5–6.3 %, árbol 1.7–4.8 % y SVM 5.2–9.0 %. En ningún remuestreo de test algún modelo empeoró a la línea base.
+- **Los intervalos de RMSE por modelo se traslapan mucho, pero eso no es lo que decide el orden.** Lo relevante son las diferencias pareadas (mismos juegos, mismos remuestreos):
+  - El **SVM** supera a los otros tres de forma robusta: −0.0085 frente a la regresión (IC 0.0038–0.0133), −0.0078 frente al kNN (0.0035–0.0120) y −0.0134 frente al árbol (0.0072–0.0192). Ningún intervalo incluye 0.
+  - **Regresión múltiple y kNN son indistinguibles**: diferencia de 0.0007 con intervalo de −0.0030 a 0.0044.
+  - El **árbol** es el peor: pierde frente al kNN con un intervalo que excluye 0 (0.0056, IC 0.0006–0.0107) y frente a la regresión por muy poco margen (0.0048, IC −0.0004 a 0.0101; la regresión es mejor en el 96 % de los remuestreos).
+- **Escala de las diferencias.** El SVM reduce el RMSE en 0.025 respecto a la línea base y 0.008 respecto a los siguientes. Es una ventaja estadísticamente clara, pero pequeña en términos prácticos: R² fuera de muestra de 0.138 frente a 0.092–0.096.
+- **El SVM también ordena mejor.** Su Spearman es 0.370 (0.307–0.310 en regresión y kNN, 0.270 en árbol) y su MAE es el menor (0.259).
+- **Alcance de estos intervalos.** El bootstrap solo recoge la incertidumbre por *qué juegos* cayeron en test. No recoge cuánto variaría el modelo si se entrenara con otra muestra o con otros pliegues.
+
+### Consistencia entre validación cruzada, fuera de pliegue y test
+
+#### Código
+
+```{r}
+#| label: p2-eval-consistencia
+cv_rmse  <- setNames(resumen_hp$rmse_cv, c("base", "lm", "knn", "arbol", "svm"))
+oof_rmse <- c(lm    = rmse(train2$rating, oof_lm_tr),
+              knn   = rmse(train2$rating, oof_knn_tr),
+              arbol = rmse(train2$rating, oof_tree_tr),
+              svm   = rmse(train2$rating, oof_svm_tr))
+
+consistencia <- tibble(
+  modelo = modelos4,
+  cv     = unname(cv_rmse[modelos4]),
+  oof    = unname(oof_rmse[modelos4]),
+  test   = tabla_test$RMSE[match(modelos4, tabla_test$modelo)]
+) |>
+  mutate(
+    test_menos_oof  = test - oof,
+    # RMSE de test esperado si el modelo conserva la mejora relativa que tuvo fuera de pliegue
+    test_referencia = rmse_base2 * oof / rmse_base_cv,
+    mejora_cv_pct   = 100 * (1 - cv / rmse_base_cv),
+    mejora_test_pct = 100 * (1 - test / rmse_base2),
+    modelo          = unname(etiq[modelo])
+  )
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-consistencia-tabla
+consistencia |> mutate(across(where(is.numeric), \(x) round(x, 4)))
+
+# La línea base de test es distinta a la de validación (distinta desviación del rating)
+c(base_cv = rmse_base_cv, base_test = rmse_base2)
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-eval-graf-consistencia
+consistencia |>
+  select(modelo, `validación cruzada` = cv, `fuera de pliegue` = oof, test) |>
+  pivot_longer(-modelo, names_to = "etapa", values_to = "RMSE") |>
+  mutate(etapa = factor(etapa, levels = c("validación cruzada", "fuera de pliegue", "test"))) |>
+  ggplot(aes(etapa, RMSE, group = modelo, color = modelo)) +
+  geom_line() + geom_point(size = 2) +
+  labs(title = "RMSE de cada modelo en las tres etapas", x = NULL, y = "RMSE", color = NULL)
+```
+
+#### Discusión e interpretación
+
+- **La validación fue honesta.** Para regresión, kNN y SVM el RMSE de test queda a 0.0018, 0.0026 y 0.0009 del fuera de pliegue, por debajo del umbral de 0.005 planteado. Solo el árbol se desvía más (0.0061).
+- **Frente a la referencia esperada, tres de cuatro modelos salieron mejor.** Conservando su mejora relativa, se esperaba 0.330 (regresión), 0.329 (kNN), 0.331 (árbol) y 0.323 (SVM); el test dio 0.328, 0.327, 0.333 y 0.319. El árbol es el único peor que lo esperado. La mejora relativa en test (4.7 %, 4.9 %, 3.3 %, 7.2 %) es igual o mayor que en validación (4.0 %, 4.4 %, 3.8 %, 6.1 %) en tres de los cuatro modelos y menor solo en el árbol.
+- **El sobreajuste del SVM en entrenamiento no se trasladó a test.** Su RMSE ajustado en train (0.262) era muy optimista, pero eso no significa que generalice mal: el resultado fuera de pliegue (0.318) ya lo anticipaba, y en test dio 0.319. La brecha de 0.057 mide el optimismo del ajuste sobre los propios datos, no el error con juegos nuevos.
+- **La línea base de test (0.3439) es mayor que la de validación (0.3394)**, así que comparar RMSE absolutos entre etapas confunde; por eso se usó la mejora relativa.
+
+### Calibración y sesgo
+
+#### Código
+
+```{r}
+#| label: p2-eval-calibracion
+# Regresión del rating observado sobre el predicho: pendiente 1 = bien calibrado
+calib <- map_dfr(modelos4, \(m) {
+  d   <- tibble(obs = obs, pred = pred_mat[, m])
+  fit <- lm(obs ~ pred, data = d)
+  ci  <- confint(fit)["pred", ]
+  tibble(modelo = unname(etiq[m]), intercepto = unname(coef(fit)[1]),
+         pendiente = unname(coef(fit)["pred"]), ic_inf = ci[1], ic_sup = ci[2])
+})
+
+# Rating observado promedio por décil de predicción
+decil_cal <- map_dfr(modelos4, \(m) {
+  tibble(obs = obs, pred = pred_mat[, m]) |>
+    mutate(decil = ntile(pred, 10)) |>
+    group_by(decil) |>
+    summarise(pred_medio = mean(pred), obs_medio = mean(obs), n = n(), .groups = "drop") |>
+    mutate(modelo = unname(etiq[m]))
+})
+
+# Error según el rating real (terciles de train2): regresión hacia la media
+por_clase <- map_dfr(c("base", modelos4), \(m) {
+  tibble(modelo = unname(etiq[m]), clase_obs = a_clase_tr(obs), error = err_mat[, m])
+}) |>
+  group_by(modelo, clase_obs) |>
+  summarise(n = n(), sesgo = mean(error), RMSE = sqrt(mean(error^2)), .groups = "drop")
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-calibracion-tabla
+calib |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+# Diferencia de rating observado entre el décil más alto y el más bajo de predicción
+decil_cal |>
+  filter(decil %in% c(1, 10)) |>
+  select(modelo, decil, obs_medio) |>
+  pivot_wider(names_from = decil, values_from = obs_medio, names_prefix = "decil_") |>
+  mutate(diferencia = decil_10 - decil_1) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+por_clase |>
+  select(modelo, clase_obs, sesgo) |>
+  pivot_wider(names_from = clase_obs, values_from = sesgo) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3)))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-eval-graf-obs-pred
+#| fig-height: 6
+as_tibble(pred_mat[, modelos4]) |>
+  mutate(obs = obs) |>
+  pivot_longer(-obs, names_to = "modelo", values_to = "pred") |>
+  mutate(modelo = unname(etiq[modelo])) |>
+  ggplot(aes(pred, obs)) +
+  geom_point(alpha = 0.15) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "firebrick") +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "steelblue") +
+  facet_wrap(~modelo) +
+  coord_cartesian(xlim = range(obs), ylim = range(obs)) +
+  labs(title = "Test: rating observado vs. predicho",
+       x = "Rating predicho", y = "Rating observado")
+```
+
+```{r}
+#| label: p2-eval-graf-deciles
+ggplot(decil_cal, aes(pred_medio, obs_medio, color = modelo)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  geom_line() + geom_point() +
+  labs(title = "Calibración por deciles de predicción (test)",
+       x = "Rating predicho promedio del decil", y = "Rating observado promedio del decil",
+       color = NULL)
+```
+
+```{r}
+#| label: p2-eval-graf-clase
+ggplot(por_clase, aes(clase_obs, sesgo, fill = modelo)) +
+  geom_hline(yintercept = 0) +
+  geom_col(position = "dodge") +
+  labs(title = "Sesgo según el rating real del juego (test)",
+       subtitle = "Positivo: el modelo sobreestima. Negativo: subestima",
+       x = "Clase observada (terciles de train2)", y = "Error medio (predicho − observado)", fill = NULL)
+```
+
+#### Discusión e interpretación
+
+- **Las predicciones no están demasiado contraídas respecto a su capacidad real.** Las pendientes de calibración quedan por debajo de 1: regresión 0.879 (IC 0.752–1.010), kNN 0.930 (0.798–1.060), árbol 0.801 (0.666–0.935) y SVM 0.847 (0.751–0.943). Una pendiente menor que 1 significa que, cuando el modelo predice más alto o más bajo que el promedio, el rating real se desvía un poco menos de lo que el modelo anuncia. Esto corrige lo anticipado antes: aunque la dispersión de las predicciones es solo 30–44 % de la del rating, esa contracción es la que corresponde a una señal tan débil.
+  - Regresión y kNN son compatibles con una calibración perfecta (sus intervalos incluyen 1).
+  - **SVM y árbol son algo sobreconfiados**: sus intervalos excluyen 1, así que sus predicciones extremas se alejan de la media más de lo que justifican los datos (un SVM encogiendo sus predicciones un 15 % hacia la media estaría mejor calibrado).
+- **Los modelos ordenan juegos de forma monótona.** El rating observado promedio del décil de predicción más alta menos el del más bajo es 0.465 con el SVM (4.12 frente a 3.66), 0.353 con la regresión, 0.328 con el kNN y 0.233 con el árbol (3.92 frente a 3.69). El árbol separa menos porque solo tiene 14 valores posibles.
+- **La regresión hacia la media sigue presente en los extremos.** Los juegos de rating bajo se sobreestiman y los de rating alto se subestiman en cerca de un tercio de punto:
+
+| Modelo | Sesgo en juegos Bajo | Medio | Alto |
+|---|---|---|---|
+| Línea base | +0.386 | −0.031 | −0.376 |
+| Regresión múltiple | +0.349 | −0.034 | −0.328 |
+| kNN | +0.353 | −0.031 | −0.328 |
+| Árbol | +0.362 | −0.020 | −0.326 |
+| SVM | +0.322 | −0.033 | −0.306 |
+
+  Los modelos reducen solo entre 0.03 y 0.08 este sesgo respecto a la línea base; el SVM es el que más. El sesgo global es mínimo (de 0.002 a 0.014); el del árbol es el mayor (+0.0136).
+
+### Error por subgrupos
+
+#### Código
+
+```{r}
+#| label: p2-eval-subgrupos
+sub_te <- test_fe |>
+  select(id, developer_faltante, publisher_faltante, exper_dev, exper_pub) |>
+  left_join(select(test2, id, anio, suggestions_count), by = "id") |>
+  mutate(
+    rating = obs,
+    grupo_anio = factor(
+      replace_na(as.character(cut(anio, c(-Inf, 1999, 2004, 2009, 2014, 2019, Inf),
+                                  labels = c("≤1999", "2000-04", "2005-09", "2010-14",
+                                             "2015-19", "2020+"))), "sin año"),
+      levels = c("≤1999", "2000-04", "2005-09", "2010-14", "2015-19", "2020+", "sin año")),
+    grupo_sug = cut(suggestions_count,
+                    c(-Inf, quantile(train2$suggestions_count, c(.25, .5, .75)), Inf),
+                    labels = c("Q1 (pocas)", "Q2", "Q3", "Q4 (muchas)")),
+    desarrollador = case_when(developer_faltante == 1 ~ "sin desarrollador",
+                              exper_dev == 0          ~ "desarrollador no visto en train",
+                              TRUE                    ~ "desarrollador conocido"),
+    editor = case_when(publisher_faltante == 1 ~ "sin editor",
+                       exper_pub == 0          ~ "editor no visto en train",
+                       TRUE                    ~ "editor conocido")
+  )
+
+stopifnot(identical(sub_te$id, resultados_test$id))
+err_df <- bind_cols(sub_te, as_tibble(err_mat))
+
+rmse_grupo <- function(datos, var) {
+  datos |>
+    group_by(grupo = {{ var }}) |>
+    summarise(n = n(), across(c(base, lm, knn, arbol, svm), \(x) sqrt(mean(x^2))),
+              .groups = "drop") |>
+    mutate(across(c(base, lm, knn, arbol, svm), \(x) round(x, 4)))
+}
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-subgrupos-tablas
+rmse_grupo(err_df, grupo_anio)
+rmse_grupo(err_df, grupo_sug)
+rmse_grupo(err_df, desarrollador)
+rmse_grupo(err_df, editor)
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-eval-graf-subgrupos
+#| fig-height: 6
+bind_rows(
+  mutate(rmse_grupo(err_df, grupo_anio),  variable = "Año de lanzamiento", grupo = as.character(grupo)),
+  mutate(rmse_grupo(err_df, grupo_sug),   variable = "Sugerencias",        grupo = as.character(grupo)),
+  mutate(rmse_grupo(err_df, desarrollador), variable = "Desarrollador",     grupo = as.character(grupo)),
+  mutate(rmse_grupo(err_df, editor),      variable = "Editor",             grupo = as.character(grupo))
+) |>
+  pivot_longer(c(base, lm, knn, arbol, svm), names_to = "modelo", values_to = "RMSE") |>
+  mutate(modelo = unname(etiq[modelo])) |>
+  ggplot(aes(RMSE, grupo, color = modelo)) +
+  geom_point() +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(title = "RMSE en test por subgrupo de juegos", x = "RMSE", y = NULL, color = NULL)
+```
+
+#### Discusión e interpretación
+
+- **Los modelos superan a la línea base en casi todos los grupos.** Las ganancias son mayores donde hay más información:
+  - **Juegos con muchas sugerencias** (cuartil superior): el SVM llega a 0.296 frente a 0.327 de la línea base (−9.5 %); en el cuartil inferior, 0.325 frente a 0.338 (−3.8 %).
+  - **Juegos de 2005 a 2019:** el SVM es el mejor en 2005–09 (0.291 frente a 0.321), 2010–14 (0.312 frente a 0.350) y 2015–19 (0.334 frente a 0.364). Los juegos anteriores a 2000 son los únicos donde el kNN lo supera (0.316 frente a 0.317).
+- **Los grupos donde los modelos aportan poco o nada** son los que tienen valores "no vistos" o faltantes:
+  - **Desarrollador no visto** (442 juegos, 24.7 % de test): los modelos bajan de 0.376 (base) solo a 0.355–0.359; el árbol queda en 0.380, sin ganancia.
+  - **Editor no visto** (285 juegos, 15.9 %): regresión 0.365, kNN 0.362, SVM 0.357 frente a 0.382 de la línea base, pero el **árbol llega a 0.403, peor que la propia línea base**.
+  - **Sin editor** (91 juegos): regresión 0.344 y base 0.344, sin ganancia; kNN 0.340, árbol 0.333, SVM 0.337.
+  - **Sin año** (29 juegos): 0.372 a 0.384 frente a 0.384; son pocos juegos y el resultado es inestable.
+- **Los juegos de "desarrollador no visto" son también los más difíciles de por sí:** la línea base tiene en ellos un RMSE de 0.376 frente a 0.334 en los de desarrollador conocido, y su rating medio es menor (3.81 frente a 3.94). Los grupos con menos de 100 juegos no permiten conclusiones firmes.
+
+### Clasificación por terciles
+
+El problema original es de regresión; esta sección solo traduce las predicciones a clases (Bajo, Medio, Alto) con los cortes de `train2` (3.80 y 4.09) para describir qué tan útiles serían en una decisión de tres categorías.
+
+#### Código
+
+```{r}
+#| label: p2-eval-clases
+clase_obs <- a_clase_tr(obs)
+
+eval_clases <- map_dfr(modelos4, \(m) {
+  clase_pred <- a_clase_tr(pred_mat[, m])
+  cm <- confusionMatrix(clase_pred, clase_obs)
+  tibble(
+    modelo       = unname(etiq[m]),
+    exactitud    = unname(cm$overall["Accuracy"]),
+    kappa        = unname(cm$overall["Kappa"]),
+    recall_bajo  = unname(cm$byClass["Class: Bajo",  "Sensitivity"]),
+    recall_medio = unname(cm$byClass["Class: Medio", "Sensitivity"]),
+    recall_alto  = unname(cm$byClass["Class: Alto",  "Sensitivity"]),
+    pct_error_grave = 100 * mean((clase_pred == "Bajo" & clase_obs == "Alto") |
+                                 (clase_pred == "Alto" & clase_obs == "Bajo"))
+  )
+})
+
+# Referencia: exactitud de predecir siempre la clase más frecuente
+exactitud_ref <- max(prop.table(table(clase_obs)))
+
+matrices <- map_dfr(modelos4, \(m) {
+  as_tibble(table(predicho = a_clase_tr(pred_mat[, m]), observado = clase_obs)) |>
+    mutate(modelo = unname(etiq[m]))
+})
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-clases-tabla
+eval_clases |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+c(exactitud_siempre_clase_mas_frecuente = round(exactitud_ref, 3))
+```
+
+#### Gráficas
+
+```{r}
+#| label: p2-eval-graf-clases
+ggplot(matrices, aes(observado, predicho, fill = n)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = n)) +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  facet_wrap(~modelo) +
+  labs(title = "Matrices de confusión por terciles (test)",
+       x = "Clase observada", y = "Clase predicha", fill = "Juegos")
+```
+
+#### Discusión e interpretación
+
+- **La concordancia con los terciles reales es débil, aunque superior al azar.** La exactitud es 0.387 (regresión), 0.388 (kNN) y 0.390 (árbol) frente a 0.350 de predecir siempre "Medio", y 0.427 en el SVM. Los kappa van de 0.088 a 0.089 en esos tres y 0.145 en el SVM; son concordancias débiles.
+- **El SVM es el único que detecta con algún éxito los extremos.** Sensibilidad en "Alto": 0.234 (SVM) frente a 0.102–0.137 (resto); en "Bajo": 0.380 (SVM), 0.349 (árbol), 0.287 (kNN) y 0.273 (regresión). Lo contrario ocurre con "Medio": regresión 0.765, kNN 0.786, árbol 0.725 y SVM 0.674. La alta sensibilidad en "Medio" de los demás modelos refleja que mandan casi todo a esa clase, no habilidad.
+- **Errores graves (predecir Bajo cuando es Alto, o al revés):** 4.1 % en la regresión, 4.0 % en el kNN, 5.2 % en el SVM y 7.3 % en el árbol. El SVM acierta más en los extremos pero también se equivoca de extremo con más frecuencia que regresión y kNN, y el árbol es el que más se equivoca así.
+- Esta traducción a clases es solo descriptiva; el modelo se entrenó para predecir un valor continuo y no se optimizó para clasificar.
+
+### Diagnóstico de la asimetría de la experiencia del editor y del desarrollador
+
+En la sección de ingeniería de características se anotó que `exper_pub` y `exper_dev` no son simétricas entre `train2` y `test2`: para un juego de entrenamiento el conteo de su editor o desarrollador **incluye al propio juego** (así que nunca vale 0 si tiene editor), mientras que un juego de test cuyo editor o desarrollador no aparece en `train2` recibe 0, el mismo valor que un juego sin editor.
+
+Los resultados de la prueba en test dan una pista de que esto tiene efecto: la hoja del árbol que predice 4.11 pasó de 3.6 % de los juegos de entrenamiento (255 juegos) a 8.0 % de los de test (144 juegos), cuando por el tamaño del conjunto de prueba se esperarían unos 64. Un split estratificado por `rating` no debería provocar un salto así por azar.
+
+#### Código
+
+```{r}
+#| label: p2-eval-asimetria
+asimetria <- bind_rows(
+  train = train_fe |>
+    summarise(sin_desarrollador = 100 * mean(developer_faltante == 1),
+              desarrollador_no_visto = 100 * mean(exper_dev == 0 & developer_faltante == 0),
+              sin_editor = 100 * mean(publisher_faltante == 1),
+              editor_no_visto = 100 * mean(exper_pub == 0 & publisher_faltante == 0)),
+  test = test_fe |>
+    summarise(sin_desarrollador = 100 * mean(developer_faltante == 1),
+              desarrollador_no_visto = 100 * mean(exper_dev == 0 & developer_faltante == 0),
+              sin_editor = 100 * mean(publisher_faltante == 1),
+              editor_no_visto = 100 * mean(exper_pub == 0 & publisher_faltante == 0)),
+  .id = "conjunto"
+)
+
+# Sesgo por grupo: ¿alguno de los modelos trata distinto a los juegos con valor "no visto"?
+sesgo_grupo <- err_df |>
+  group_by(desarrollador) |>
+  summarise(n = n(), pct = 100 * n() / nrow(err_df), obs_medio = mean(rating),
+            across(c(lm, knn, arbol, svm), mean), .groups = "drop")
+
+# Reglas de cada hoja del árbol (para identificar la hoja que predice 4.11)
+reglas_arbol <- rpart.rules(modelo_tree2, cover = TRUE, roundint = FALSE)
+```
+
+#### Resultados
+
+```{r}
+#| label: p2-eval-asimetria-tabla
+asimetria |> mutate(across(where(is.numeric), \(x) round(x, 2)))
+
+sesgo_grupo |> mutate(across(where(is.numeric), \(x) round(x, 3)))
+
+reglas_arbol
+```
+
+#### Discusión e interpretación
+
+- **La asimetría está confirmada.** En `train2`, `desarrollador_no_visto` y `editor_no_visto` valen 0 por construcción; en `test2` son **24.7 % y 15.9 %** de los juegos. Es decir, uno de cada cuatro juegos de prueba tiene un desarrollador que no aparece en entrenamiento y uno de cada seis un editor sin aparecer. Esto es independiente del split: la cola larga de desarrolladores y editores con un solo juego hace que muchos queden fuera de cualquier conjunto de entrenamiento.
+- **El árbol los trata mal.** La regla de la hoja de 4.1 (la que pasó de 3.6 % a 8.0 % de los juegos) es: `gen_indie < 0.5`, `anio_z ≥ −0.54` (juegos de 2006 en adelante), `exper_pub < 0.35` y `exper_dev < 1.5`. El corte `exper_pub < 0.35` solo lo cumplen juegos con `exper_pub = 0`: en entrenamiento, los juegos **sin editor**; en test, también los de **editor no visto**. Los juegos de editor no visto reciben la predicción de una hoja aprendida con juegos sin editor. Resultado: su RMSE en el grupo de editor no visto es 0.403, peor que la línea base (0.382), y su sesgo en el grupo de desarrollador no visto es +0.100, con ratings medios reales de 3.81.
+- **Regresión, kNN y SVM sufren menos** porque usan `exper_pub` y `exper_dev` de forma continua y no con un corte duro. Aun así, los tres sobreestiman a los juegos de desarrollador no visto (sesgos de +0.038, +0.059 y +0.028), mientras que a los de desarrollador conocido los subestiman un poco (−0.008 a −0.011).
+- **Impacto en el error global:** moderado. Los modelos distintos al árbol no se desvían más de 0.003 del fuera de pliegue. El árbol sí se aleja (0.0061) y es el único que queda peor que su referencia. La corrección posible (`log1p(frecuencia − 1)` en entrenamiento, y calcular las frecuencias solo con los pliegues de entrenamiento al validar) queda como candidata para la segunda ronda de ingeniería de características.
+
+### Casos con mayor error
+
+```{r}
+#| label: p2-eval-casos
+mejor <- tabla_test |> filter(modelo != "base") |> slice_min(RMSE, n = 1) |> pull(modelo)
+mejor   # modelo con menor RMSE en test
+
+resultados_test |>
+  mutate(pred = .data[[paste0("pred_", mejor)]], error = pred - rating) |>
+  slice_max(abs(error), n = 10) |>
+  left_join(select(raw2, id, name), by = "id") |>
+  left_join(select(test2, id, anio, suggestions_count), by = "id") |>
+  transmute(id, juego = str_trunc(name, 35), anio, suggestions_count,
+            rating, pred = round(pred, 3), error = round(error, 3))
+```
+
+#### Discusión e interpretación
+
+- **Los diez mayores errores del SVM son todos juegos de rating extremo** (observado ≥ 4.5 o ≤ 3.4) predichos entre 3.7 y 4.2; siete son juegos muy bien valorados subestimados (*Hazumi and the Pregnation*, 5.00 frente a 3.84; *Red Dead Redemption 2*, 4.59 frente a 3.73; *The Elder Scrolls IV: Shivering Isles*, 4.53 frente a 3.67; *Deltarune: Chapter 2*, 4.59 frente a 3.75), y tres son juegos mal valorados sobreestimados (*Super Mario Run*, 3.30 frente a 4.15; *King's Field II*, 3.33 frente a 4.18; *Revelations: Persona*, 3.40 frente a 4.24).
+- Es coherente con la regresión hacia la media de los extremos. Una lectura razonable (no comprobable con estos datos) es que lo que distingue a un juego excepcional de uno promedio, como la recepción de la crítica, el presupuesto o las ventas, no está en estas variables de catálogo.
+
+### Resumen numérico
+
+```{r}
+#| label: p2-eval-resumen
+resumen_eval <- tabla_test_ic |>
+  filter(modelo != "base") |>
+  left_join(select(eval_clases, modelo_et = modelo, exactitud, kappa) |>
+              mutate(modelo = names(etiq)[match(modelo_et, etiq)]) |> select(-modelo_et),
+            by = "modelo") |>
+  transmute(modelo = unname(etiq[modelo]),
+            RMSE_test = RMSE, ic_inf, ic_sup,
+            mejora_vs_base_pct, R2_oos, spearman, exactitud, kappa) |>
+  arrange(RMSE_test) |>
+  mutate(across(where(is.numeric), \(x) round(x, 4)))
+
+resumen_eval
+
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+write_csv(resumen_eval, here("Data", "Processed", "evaluacion_p2_test.csv"))
+```
+
+### Conclusiones de la validación (escritas antes de ver el error de test)
+
+Estas conclusiones se apoyan en la validación cruzada, los resultados fuera de pliegue y el comportamiento de las predicciones en test. Se escribieron antes de calcular el RMSE de test, como expectativa; las conclusiones de la evaluación, más abajo, las contrastan con el resultado de test.
+
+1. **La señal es débil y todos los modelos mejoran poco a la línea base.** El RMSE de validación cruzada va de 0.3188 (SVM) a 0.3265 (árbol) frente a 0.3394 de la línea base: una mejora de entre 3.8 % y 6.1 %. El R² fuera de pliegue es de 0.07 a 0.12. Con estas variables queda sin explicar entre el 88 % y el 93 % de la variabilidad del rating.
+
+2. **El SVM es el mejor en validación, pero su ventaja es modesta y viene con sobreajuste.** Su RMSE fuera de pliegue es 0.318 frente a 0.324 del kNN, 0.326 de la regresión y 0.327 del árbol; es el único con R² cercano a 0.12 y con una dispersión de predicciones algo mayor (`razon_sd` de 0.44 frente a 0.30–0.34). Pero ajusta el entrenamiento mucho mejor de lo que generaliza (RMSE 0.262 frente a 0.318, brecha de 0.057; en los otros tres, de 0.005 a 0.008), y el 68 % de los juegos son vectores de soporte. La ventaja del SVM sobre el kNN en validación cruzada (0.006) es parecida a la desviación estándar entre pliegues (≈ 0.007).
+
+3. **Regresión múltiple, kNN y árbol están prácticamente empatados.** Sus RMSE de validación cruzada difieren en 0.002 (0.3259, 0.3244 y 0.3265, respectivamente), menos que la variabilidad entre pliegues (≈ 0.006). Con estos datos no hay base para ordenarlos; la elección entre ellos debería depender de la interpretabilidad, no del error.
+
+4. **Los cuatro modelos contraen mucho las predicciones.** Su dispersión es entre el 30 % y el 44 % de la del rating real, y entre el 63 % y el 76 % de las predicciones cae en la clase "Medio" (frente a un tercio observado). Los extremos casi no se predicen: el árbol solo puede dar 14 valores distintos (de 3.57 a 4.12). Cualquier uso que requiera identificar juegos muy buenos o muy malos tendrá poca capacidad.
+
+5. **Las variables que más pesan coinciden entre modelos.** En la regresión, los términos de mayor |t| son géneros (`gen_indie`, `gen_action`, `gen_sports`, todos con coeficiente negativo), editores grandes (`pub_bethesda_softworks`, `pub_nintendo`, con coeficiente positivo), los indicadores de dato faltante (`developer_faltante`, `anio_faltante`) y `exper_dev`; solo 27 de 136 términos son significativos al 5 %. El árbol usa 10 variables, entre ellas `gen_indie`, `gen_sports`, el año, `exper_pub`, `exper_dev` y `publisher_faltante`. La coincidencia en género, año, faltantes y experiencia del desarrollador es la señal más consistente del análisis. En el año, el rating observado es más alto antes de 2005 (≈ 4.0) que en 2010–2019 (≈ 3.85).
+
+6. **En test, las predicciones se comportan como en entrenamiento.** Las medias coinciden en 3.91; la dispersión de predicciones es similar (por ejemplo, regresión 0.120 frente a 0.117 y SVM 0.154 frente a 0.149); la distancia media a los vecinos del kNN es la misma en test y train (razón 0.993); y apenas el 0.3 % de los juegos de test queda fuera del rango de variables de entrenamiento. Los modelos no están extrapolando de forma generalizada. Las excepciones son el árbol (dispersión 0.114 frente a 0.102 en entrenamiento) y el apalancamiento de la regresión (14.6 % sobre el umbral frente a 12.6 %).
+
+7. **Hay una limitación detectada que puede afectar el error de test.** La hoja del árbol que predice 4.11 pasó de 3.6 % a 8.0 % de los juegos, un salto incompatible con el azar de un split estratificado. Es compatible con la asimetría de `exper_pub` y `exper_dev` descrita arriba (el conteo de entrenamiento incluye al propio juego). Si el diagnóstico lo confirma, los RMSE de validación y fuera de pliegue de los modelos que usan esas variables son algo optimistas, y la corrección sería parte de la segunda ronda de ingeniería de características, no de esta evaluación.
+
+8. **Cómo leer el RMSE de test.** Como la línea base es mayor en test (0.3439 que 0.3394), se compara por mejora relativa. Si cada modelo conserva su mejora de validación, el RMSE de test sería aproximadamente 0.322 (SVM), 0.328 (kNN), 0.330 (regresión) y 0.331 (árbol). Un RMSE de test claramente mayor que esa referencia indicaría sobreajuste o el efecto de la asimetría anterior; uno menor, que la validación fue pesimista. En ninguno de los casos una diferencia de milésimas entre modelos debe tomarse como orden real sin mirar sus intervalos de `comparacion_pares`.
+
+9. **Los modelos coinciden en parte.** Las predicciones de test de la regresión, el kNN y el SVM se correlacionan entre 0.71 y 0.78; el árbol queda más aislado (0.53 a 0.55), como cabe esperar de un modelo con solo 14 valores posibles. Que tres modelos tan distintos ordenen de forma parecida a los juegos respalda que hay una señal real, aunque pequeña.
+
+**Lo que esta evaluación no responde todavía:** si la ingeniería de características o el ajuste de hiperparámetros mejoraron a los modelos de la parte 1. Para eso hace falta la segunda parte de la evaluación, con los modelos de la parte 1 reajustados con `train2`, `test2` y `ctrl2`.
+
+### Conclusiones de la evaluación (primera parte)
+
+Estas conclusiones usan solo los modelos de la parte 2. No dicen si la ingeniería de características o el ajuste de hiperparámetros mejoraron a los de la parte 1; eso se evalúa en la segunda parte.
+
+1. **Todos los modelos mejoran a la línea base en test, con intervalos que excluyen cero.** La mejora va de 3.3 % (árbol) a 7.2 % (SVM). Con RMSE de 0.319 a 0.333 frente a 0.344, se explica entre el 6 % y el 14 % de la variabilidad del rating en juegos nuevos: hay señal en las variables de catálogo, pero es débil.
+
+2. **El SVM es el mejor modelo y su ventaja es robusta pero pequeña.** Supera a los otros tres con diferencias pareadas cuyo intervalo excluye 0 (0.008 a 0.013 de RMSE), y es el mejor en R² (0.138), MAE (0.259), Spearman (0.370) y exactitud por terciles (0.427 frente a 0.350 de referencia). Su sobreajuste en entrenamiento no se trasladó a test: el RMSE de test (0.319) coincide con el fuera de pliegue (0.318).
+
+3. **Regresión múltiple y kNN rinden igual; el árbol es el más débil.** La diferencia entre regresión y kNN es de 0.0007 (intervalo de −0.003 a 0.004). El árbol pierde frente al kNN de forma significativa y frente a la regresión por poco margen. Si interesa interpretar y no solo predecir, la regresión múltiple pierde muy poco frente al kNN y es la más explicable.
+
+4. **La validación cruzada fue una guía confiable.** Para regresión, kNN y SVM el RMSE de test queda a menos de 0.003 del fuera de pliegue, y la mejora relativa se mantiene o crece en test. El árbol es la excepción (brecha de 0.006 y peor mejora relativa en test que en validación).
+
+5. **Los modelos ordenan mejor de lo que predicen.** El décil de mayor predicción tiene un rating medio 0.33 a 0.47 puntos mayor que el de menor predicción (SVM 0.465; árbol 0.233). Sirven para jerarquizar juegos, no para predecir el valor exacto ni para detectar extremos: la sensibilidad en "Alto" es de 0.10 a 0.23 y los sesgos en los extremos siguen en torno a ±0.3 (la línea base tiene ±0.38).
+
+6. **El nivel de contracción es el adecuado para esta señal.** Las pendientes de calibración (0.80 a 0.93) indican que las predicciones no están demasiado encogidas; SVM y árbol son incluso algo sobreconfiados.
+
+7. **Los modelos funcionan mejor en juegos populares y de 2005 a 2019, y peor con información faltante.** El SVM mejora hasta un 9.5 % a la línea base en el cuartil de más sugerencias; en los juegos con desarrollador o editor no visto en entrenamiento (24.7 % y 15.9 % de test) la mejora es de apenas 5 a 7 %, y no hay ganancia sin editor o sin año.
+
+8. **Se confirmó una limitación de la ingeniería de características.** `exper_pub` y `exper_dev` son asimétricas entre entrenamiento y test: en train nunca valen 0 con editor o desarrollador, en test sí en el 15.9 % y el 24.7 % de los juegos. El árbol es el más afectado, porque su hoja de 4.1 mezcla juegos sin editor con juegos de editor no visto, y en el grupo de editor no visto queda peor que la línea base (0.403 frente a 0.382). Es la causa más probable de que el árbol sea el único modelo con peor resultado que el esperado, y un candidato a corregir en la segunda ronda de ingeniería de características.
+
+9. **Los mayores errores son juegos de rating extremo.** Los diez peores casos del SVM tienen ratings de 4.5 o más o de 3.4 o menos y se predicen entre 3.7 y 4.2. Con la información de catálogo disponible, los modelos no distinguen a los juegos excepcionales.
+
+10. **Lo que queda abierto:** (a) la comparación con los modelos de la parte 1 reajustados con el split de `caret`, que dirá cuánto aportó la ingeniería de características y el ajuste de hiperparámetros; (b) decidir, con estos resultados, si se aplica alguna de las técnicas dejadas pendientes, empezando por la corrección de la asimetría descrita en la conclusión 8.

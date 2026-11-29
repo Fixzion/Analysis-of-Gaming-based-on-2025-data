@@ -1,0 +1,5 @@
+modelo,hiperparametros,rmse_cv
+Regresión múltiple,ninguno,0.32700013483871737
+kNN,k = 41,0.3262490706976736
+Árbol de regresión,"cp = 0.002, maxdepth = 4 (fijados a mano)",NA
+SVM,"cost = 1, gamma = 0.01, epsilon = 0.2",0.32800612409118235

@@ -1,0 +1,618 @@
+---
+title: "Analysis-of-Gaming-based-on-2025-data (Parte 4)"
+author: "Oscar Romero Mendoza"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+execute:
+  warning: false
+  message: false
+---
+
+# Librerias
+
+```{r}
+#| label: p4-librerias
+library(tidyverse)
+library(here)
+library(knitr)
+```
+
+```{r}
+#| label: p4-auxiliares
+# Formatos para los números que aparecen dentro del texto
+f3  <- \(x) formatC(x, format = "f", digits = 3)
+f4  <- \(x) formatC(x, format = "f", digits = 4)
+pct <- \(x) paste0(formatC(x, format = "f", digits = 1), "%")
+ruta_p <- function(...) here("Data", "Processed", ...)
+ruta_c <- function(...) here("Data", "Cache", ...)
+rmse   <- function(o, p) sqrt(mean((o - p)^2))
+```
+
+# Parte 4: ensambles, texto y codificación por objetivo
+
+## Objetivo
+
+Las partes 1 a 3 llegaron a un techo: el mejor modelo fue el SVM de la parte 2 (RMSE de prueba 0.319, 7% mejor que predecir la media), y la parte 3 mostró que regularizar (ridge, lasso) o cambiar la familia y el enlace del GLM no mueve el error. Cuando modelos tan distintos empatan, el límite no está en el ajuste sino en **la información que reciben las variables** y en **la forma del modelo**.
+
+El diagnóstico que guía esta parte tiene tres puntos:
+
+1. **Desarrolladores y editores.** En la parte 2 solo los valores con al menos 30 juegos se convirtieron en columnas. La mayoría de los juegos pertenece a estudios pequeños, que quedaban todos en la misma categoría "otro". La identidad del estudio es justamente lo que más dice sobre la calidad esperada de un juego, y se estaba perdiendo.
+2. **El texto no se usaba.** La descripción y el nombre del juego estaban en los datos limpios, pero ninguna variable los aprovechaba.
+3. **No había ensambles.** El único modelo de árboles fue un árbol de regresión, que es inestable y de alta varianza. Random Forest y boosting promedian o encadenan cientos de árboles y capturan interacciones que un modelo lineal no ve.
+
+Además se corrige un problema de método de la parte 2: las variables `exper_*` (experiencia del editor y del desarrollador) contaban el propio juego en entrenamiento, pero no en prueba. Así, en entrenamiento un editor nunca tenía experiencia 0, y en prueba sí. Esa asimetría es una forma de fuga de información.
+
+| Aspecto | Partes 2 y 3 | Parte 4 | Motivo |
+|------------------|------------------|------------------|------------------|
+| Split y pliegues | Seed 123, 80/20, 10 pliegues | **Los mismos** | Comparación sobre los mismos juegos |
+| Estudios poco frecuentes | Todos en "otro" | Codificación por objetivo suavizada (`te_dev`, `te_pub`) | Recuperar la señal de la larga cola |
+| Texto | No se usa | Puntaje de ridge sobre TF-IDF (`texto`) | Información no aprovechada |
+| `exper_*` | Cuenta el propio juego en train | Lo descuenta, y añade `dev_nuevo` / `pub_nuevo` | Corrige la fuga |
+| Dónde se construyen las variables | Una vez, con todo train | **Dentro de cada pliegue** | La validación cruzada no ve información del pliegue de validación |
+| Modelos | lm, kNN, árbol, SVM, ridge, lasso, GLM | Elastic net, Random Forest, XGBoost, SVM, red neuronal y *stacking* | Ensambles y combinación de modelos |
+| Prueba | Una vez por parte | Una sola vez, al final | Estimación honesta del error |
+
+Decisiones de diseño:
+
+- **Todo lo que aprende de los datos se calcula dentro de cada pliegue:** vocabularios, medianas, frecuencias, codificaciones por objetivo y el modelo de texto. Para validar, cada pliegue construye sus variables solo con sus 9/10 de entrenamiento. Para la prueba, se construyen con todo train.
+- **Las variables que usan `rating`** (codificación por objetivo y puntaje de texto) se calculan para las filas de entrenamiento **fuera de pliegue**, con una validación cruzada interna de 5 pliegues. Así, ningún juego recibe una variable calculada con su propio rating. Sin esto, los modelos flexibles memorizarían el objetivo y la validación cruzada sería optimista.
+- **Los hiperparámetros, el número de árboles y los pesos del stacking se eligen solo con train.**
+- **El conjunto de prueba se usa una sola vez.** Se evalúan todos los modelos a la vez y se comparan con las predicciones guardadas de las partes 2 y 3.
+- **Este reporte no vuelve a entrenar nada.** Lee los resultados que guardan los scripts de `R/`, y todos los números del texto se calculan en línea a partir de esos archivos, para que el texto y las tablas no puedan desincronizarse.
+
+## Cómo se ejecuta
+
+El cómputo está en tres scripts de la carpeta `R/`, que se ejecutan en orden desde la carpeta del proyecto. Las funciones comunes están en `R/p4_funciones.R` y el código completo está en el apéndice.
+
+| Script | Qué hace | Tiempo aproximado | Salida |
+|------------------|------------------|------------------|------------------|
+| `p4_01_caracteristicas.R` | Construye las variables de los 10 pliegues y las de train → test | 1 min | `Data/Cache/p4_pliegue_XX.rds`, `p4_final.rds` |
+| `p4_02_ajuste.R` | Evalúa cada combinación de hiperparámetros en los 10 pliegues (790 trabajos en paralelo) | 5–6 h con 16 procesos | `Data/Cache/p4_ajuste.rds`, `Data/Processed/p4_ajuste_resumen.csv` |
+| `p4_03_final.R` | Predicciones fuera de pliegue, stacking, modelos finales, evaluación en prueba y SHAP | 5 min | `Data/Processed/p4_*.csv` |
+
+```{r}
+#| label: p4-ejecucion
+#| eval: false
+# Desde la carpeta ProyectoML
+# Rscript R/p4_01_caracteristicas.R
+# Rscript R/p4_02_ajuste.R
+# Rscript R/p4_03_final.R
+```
+
+`Data/Cache/` no se sube a git (está en `.gitignore`) porque se regenera con los scripts. Los resultados que lee este reporte están en `Data/Processed/`.
+
+```{r}
+#| label: p4-lectura
+ajuste    <- read_csv(ruta_p("p4_ajuste_resumen.csv"),   show_col_types = FALSE)
+cv_mod    <- read_csv(ruta_p("p4_cv_modelos.csv"),       show_col_types = FALSE)
+cv_pl     <- read_csv(ruta_p("p4_cv_por_pliegue.csv"),   show_col_types = FALSE)
+pesos     <- read_csv(ruta_p("p4_pesos_stack.csv"),      show_col_types = FALSE)
+test_res  <- read_csv(ruta_p("p4_resultados_test.csv"),  show_col_types = FALSE)
+pares     <- read_csv(ruta_p("p4_comparaciones_test.csv"), show_col_types = FALSE)
+subgrupos <- read_csv(ruta_p("p4_subgrupos_test.csv"),   show_col_types = FALSE)
+shap_var  <- read_csv(ruta_p("p4_shap_variables.csv"),   show_col_types = FALSE)
+shap_gr   <- read_csv(ruta_p("p4_shap_grupos.csv"),      show_col_types = FALSE)
+pred_te   <- read_csv(ruta_p("p4_pred_test.csv"),        show_col_types = FALSE)
+pred_oof  <- read_csv(ruta_p("p4_pred_oof_train.csv"),   show_col_types = FALSE)
+hp        <- readRDS(ruta_p("p4_hiperparametros.rds"))
+```
+
+## Datos y partición
+
+Se usan los datos del ETL de la parte 1 (`gaming_2025_etl.csv`), más el nombre, la descripción y la fecha de `gaming_2025_limpio.csv`. El split y los pliegues se generan con las mismas semillas de las partes 2 y 3. Los scripts verifican que los id coincidan con los archivos de la parte 2; aquí se repite la verificación con las predicciones guardadas.
+
+```{r}
+#| label: p4-verif-split
+ids_tr_p2 <- read_csv(ruta_p("gaming_2025_fe_train.csv"), col_select = id, show_col_types = FALSE)$id
+ids_te_p2 <- read_csv(ruta_p("gaming_2025_fe_test.csv"),  col_select = id, show_col_types = FALSE)$id
+pred_p2   <- read_csv(ruta_p("gaming_2025_pred_test.csv"),    show_col_types = FALSE)
+pred_p3   <- read_csv(ruta_p("gaming_2025_pred_test_p3.csv"), show_col_types = FALSE)
+
+# Mismos juegos de train (en el mismo orden) y de test que las partes 2 y 3 (deben ser TRUE)
+c(train_igual = identical(pred_oof$id, ids_tr_p2),
+  test_igual  = identical(pred_te$id, ids_te_p2),
+  test_p2     = identical(pred_te$id, pred_p2$id),
+  test_p3     = identical(pred_te$id, pred_p3$id))
+
+c(filas_train = nrow(pred_oof), filas_test = nrow(pred_te))
+
+# Cada juego de train está en exactamente un pliegue de validación
+table(pred_oof$pliegue)
+```
+
+## Ingeniería de características por pliegue
+
+La función `construir()` recibe un conjunto de entrenamiento y uno a transformar. Todo lo que aprende sale del primero. Las variables quedan en siete grupos:
+
+```{r}
+#| label: p4-grupos
+desc_grupos <- tribble(
+  ~grupo, ~contenido,
+  "Plataformas", "Indicadores de plataformas con ≥ 30 juegos, `plat_otro`, número de plataformas y codificación por objetivo `te_plat`",
+  "Géneros", "Indicadores de géneros, número de géneros, `genero_faltante` y `te_gen`",
+  "Editores", "Indicadores de editores con ≥ 30 juegos, `pub_otro`, `te_pub`, `exper_pub`, `pub_nuevo` y faltante",
+  "Desarrolladores", "Lo mismo para desarrolladores, más `autopublicado` (el estudio también es el editor)",
+  "Año", "Año estandarizado y su cuadrado, año faltante y lanzamiento el 1 de enero (fecha de relleno)",
+  "Sugerencias", "Conteo de sugerencias, su logaritmo e indicador de cero",
+  "Texto y nombre", "Puntaje de texto, largo de la descripción, descripción faltante, largo del nombre y secuela")
+shap_var |> count(grupo, name = "variables") |>
+  left_join(desc_grupos, by = "grupo") |>
+  arrange(desc(variables)) |>
+  kable(col.names = c("Grupo", "Variables", "Contenido"))
+```
+
+En total son `r nrow(shap_var)` predictores. Las columnas constantes en el entrenamiento de un pliegue se eliminan, y por eso el número puede variar un poco entre pliegues.
+
+### Codificación por objetivo suavizada
+
+Para cada editor, desarrollador, plataforma o género $v$ se calcula el rating medio de sus juegos en entrenamiento, contraído hacia la media global $\bar y$:
+
+$$
+\text{te}(v) = \frac{n_v \, \bar y_v + m \, \bar y}{n_v + m}, \qquad m = 20 .
+$$
+
+Un estudio con 2 juegos recibe casi la media global. Uno con 200 juegos recibe casi su propio promedio. Es la misma idea de contracción del ridge, pero aplicada a los niveles de una variable categórica. Si un juego tiene varios valores (por ejemplo, dos desarrolladores), recibe el promedio de sus codificaciones. Si ninguno de sus valores aparece en entrenamiento, recibe $\bar y$.
+
+Esta variable **usa el objetivo**. Si se calculara con todo el entrenamiento, el rating de cada juego entraría en su propia variable, y un modelo flexible lo aprovecharía. Por eso, en las filas de entrenamiento se calcula fuera de pliegue: se divide el entrenamiento en 5 partes y cada parte se codifica con las otras 4. Las filas a predecir (el pliegue de validación, o la prueba) se codifican con todo el entrenamiento.
+
+### Puntaje de texto
+
+La descripción y el nombre se tokenizan con `tidytext`, quitando palabras vacías. Las palabras del nombre llevan el prefijo `nm_`. Se construye una matriz TF-IDF con peso $\log(1 + tf) \cdot idf$, usando solo las palabras presentes en al menos 10 descripciones de entrenamiento, y sobre ella se ajusta un ridge (`cv.glmnet`, `alpha = 0`). La predicción de ese ridge es la variable `texto`. Como también usa el objetivo, se calcula fuera de pliegue igual que la codificación anterior.
+
+Resumir miles de palabras en un solo puntaje evita darle al modelo final miles de columnas dispersas: el ridge hace la reducción y los modelos de árboles reciben una sola variable informativa.
+
+### Experiencia sin fuga
+
+`exper_pub` y `exper_dev` son el logaritmo de $1 +$ el mayor número de juegos en entrenamiento entre los editores (o desarrolladores) del juego. En las filas de entrenamiento se descuenta el propio juego. Así, un estudio con un único juego tiene experiencia 0 tanto en entrenamiento como en prueba, como debe ser. `pub_nuevo` y `dev_nuevo` marcan los juegos cuyo estudio no tiene otros juegos en el entrenamiento.
+
+## Ajuste de hiperparámetros
+
+Cada combinación se evaluó en los 10 pliegues. El criterio es el RMSE medio de validación, con su error estándar $SE = SD / \sqrt{10}$.
+
+| Familia | Implementación | Grilla |
+|------------------|------------------|------------------------------------|
+| Elastic net | `glmnet` | `alpha` ∈ {0, 0.1, 0.25, 0.5, 0.75, 1} × 50 valores de `lambda` entre $10^{-4}$ y 1 |
+| Random Forest | `ranger`, 500 árboles | `mtry` ∈ {5, 10, 20, 35, 50, 75} × nodo mínimo ∈ {3, 10, 25} |
+| XGBoost | `xgboost`, `eta` = 0.03 | 30 configuraciones aleatorias de profundidad, `min_child_weight`, `subsample`, `colsample_bytree` y `lambda`; número de árboles de 1 a 2000 |
+| SVM radial | `e1071` | `cost` ∈ {0.5, 1, 2, 4} × `gamma` ∈ {0.001, 0.002, 0.005, 0.01}, `epsilon` = 0.1 |
+| Red neuronal | `nnet`, una capa oculta, promedio de 3 semillas | tamaño ∈ {3, 5, 10} × `decay` ∈ {0.5, 1, 2} |
+
+En XGBoost, el número de árboles se eligió con la curva de error de validación promediada en los 10 pliegues. Es equivalente a la parada temprana, pero sin usar el pliegue de validación para decidir cuándo parar dentro del mismo pliegue.
+
+```{r}
+#| label: p4-grillas
+# Mismas grillas que R/p4_02_ajuste.R (la de XGBoost es aleatoria con semilla fija)
+set.seed(2024)
+grid_xgb <- tibble(
+  eta = 0.03,
+  max_depth        = sample(c(2, 3, 4, 5, 6), 30, TRUE),
+  min_child_weight = sample(c(1, 5, 10, 20, 40), 30, TRUE),
+  subsample        = sample(c(0.6, 0.8, 1), 30, TRUE),
+  colsample_bytree = sample(c(0.3, 0.5, 0.7), 30, TRUE),
+  lambda           = sample(c(1, 5, 20), 30, TRUE)) |> distinct()
+grids <- list(
+  enet = tibble(alpha = c(0, 0.1, 0.25, 0.5, 0.75, 1)),
+  rf   = expand_grid(mtry = c(5, 10, 20, 35, 50, 75), min_nodo = c(3, 10, 25)),
+  xgb  = grid_xgb,
+  svm  = expand_grid(cost = c(0.5, 1, 2, 4), gamma = c(0.001, 0.002, 0.005, 0.01), epsilon = 0.1),
+  nnet = expand_grid(size = c(3, 5, 10), decay = c(0.5, 1, 2)))
+grids <- map(grids, \(g) mutate(g, cfg = row_number(), .before = 1))
+
+# Verificación: la grilla reconstruida coincide con la evaluada (deben ser TRUE)
+map_lgl(names(grids), \(f) n_distinct(ajuste$cfg[ajuste$familia == f]) == nrow(grids[[f]])) |>
+  setNames(names(grids))
+```
+
+### Elastic net
+
+```{r}
+#| label: p4-enet
+#| fig-width: 7
+#| fig-height: 4
+ajuste |> filter(familia == "enet") |> left_join(grids$enet, by = "cfg") |>
+  ggplot(aes(extra, rmse_cv, colour = factor(alpha))) +
+  geom_line() +
+  scale_x_log10() +
+  labs(x = "lambda (escala log)", y = "RMSE de validación cruzada", colour = "alpha",
+       title = "Elastic net: el valor de alpha casi no importa")
+```
+
+Todas las mezclas entre ridge (`alpha` = 0) y lasso (`alpha` = 1) llegan a un mínimo prácticamente igual. Es lo mismo que encontró la parte 3: con estas variables, el tipo de penalización no cambia el error. El elastic net mejora frente al ridge de la parte 3 por las variables nuevas, no por la penalización.
+
+### Random Forest y SVM
+
+```{r}
+#| label: p4-rf-svm
+#| fig-width: 9
+#| fig-height: 3.8
+graf_rf <- ajuste |> filter(familia == "rf") |> left_join(grids$rf, by = "cfg") |>
+  ggplot(aes(factor(mtry), factor(min_nodo), fill = rmse_cv)) +
+  geom_tile() + geom_text(aes(label = f3(rmse_cv)), size = 3) +
+  scale_fill_viridis_c(direction = -1) +
+  labs(x = "mtry", y = "Nodo mínimo", fill = "RMSE CV", title = "Random Forest")
+graf_svm <- ajuste |> filter(familia == "svm") |> left_join(grids$svm, by = "cfg") |>
+  ggplot(aes(factor(gamma), factor(cost), fill = rmse_cv)) +
+  geom_tile() + geom_text(aes(label = f3(rmse_cv)), size = 3) +
+  scale_fill_viridis_c(direction = -1) +
+  labs(x = "gamma", y = "cost", fill = "RMSE CV", title = "SVM radial")
+if (requireNamespace("patchwork", quietly = TRUE)) {
+  patchwork::wrap_plots(graf_rf, graf_svm)
+} else {
+  print(graf_rf); print(graf_svm)
+}
+```
+
+En el Random Forest, `mtry` alrededor de 10 a 20 es el punto óptimo. Con `mtry` pequeño, cada división casi nunca puede elegir las codificaciones por objetivo, que son las variables fuertes. Con `mtry` grande, los árboles se parecen demasiado entre sí y el promedio reduce menos varianza. El nodo mínimo casi no importa. En el SVM, `cost` y `gamma` se compensan: al subir uno conviene bajar el otro, y la diagonal de mejores valores es plana.
+
+### XGBoost
+
+```{r}
+#| label: p4-xgb
+#| fig-width: 7
+#| fig-height: 4
+mejores_xgb <- ajuste |> filter(familia == "xgb") |> group_by(cfg) |>
+  slice_min(rmse_cv, n = 1) |> ungroup() |> slice_min(rmse_cv, n = 5) |> pull(cfg)
+ajuste |> filter(familia == "xgb", cfg %in% mejores_xgb) |>
+  left_join(grids$xgb, by = "cfg") |>
+  mutate(config = sprintf("cfg %d: prof %d, mcw %d, sub %.1f, col %.1f, λ %d",
+                          cfg, max_depth, min_child_weight, subsample, colsample_bytree, lambda)) |>
+  ggplot(aes(extra, rmse_cv, colour = config)) +
+  geom_line() +
+  coord_cartesian(ylim = c(0.305, 0.320)) +
+  labs(x = "Número de árboles", y = "RMSE de validación cruzada", colour = NULL,
+       title = "XGBoost: las 5 mejores configuraciones") +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+Con `eta` = 0.03, el error baja hasta unos 300 a 500 árboles y después sube lentamente: el modelo empieza a sobreajustar. Las mejores configuraciones combinan árboles relativamente profundos (5 a 6 niveles, es decir, interacciones de varias variables) con submuestreo de filas y columnas, que actúa como regularización.
+
+### Red neuronal
+
+```{r}
+#| label: p4-nnet
+ajuste |> filter(familia == "nnet") |> left_join(grids$nnet, by = "cfg") |>
+  select(size, decay, rmse_cv) |>
+  pivot_wider(names_from = decay, values_from = rmse_cv, names_prefix = "decay ") |>
+  mutate(across(-size, f3)) |>
+  kable(col.names = c("Neuronas", "decay 0.5", "decay 1", "decay 2"),
+        caption = "RMSE de validación cruzada de la red neuronal")
+```
+
+La red empeora al crecer: con 10 neuronas sobreajusta, incluso con penalización fuerte. Con unos 7 mil juegos y señal débil, una red no tiene ventaja sobre los árboles.
+
+### Mejor configuración de cada familia
+
+```{r}
+#| label: p4-mejores
+mejores <- ajuste |> group_by(familia) |> slice_min(rmse_cv, n = 1, with_ties = FALSE) |> ungroup()
+# Cuántas configuraciones (sin contar lambda ni número de árboles) quedan a menos
+# de un error estándar del mínimo: si son muchas, la superficie es plana
+cerca <- ajuste |> group_by(familia, cfg) |> summarise(r = min(rmse_cv), .groups = "drop") |>
+  left_join(select(mejores, familia, mejor = rmse_cv, se), by = "familia") |>
+  group_by(familia) |> summarise(dentro_1se = sum(r <= mejor + se), total = n())
+
+describe <- c(
+  enet = sprintf("alpha = %s, lambda = %s", hp$enet$alpha, signif(hp$enet$lambda, 2)),
+  rf   = sprintf("mtry = %s, nodo mínimo = %s", hp$rf$mtry, hp$rf$min_nodo),
+  xgb  = sprintf("profundidad %s, min_child_weight %s, subsample %s, colsample %s, lambda %s, %s árboles",
+                 hp$xgb$max_depth, hp$xgb$min_child_weight, hp$xgb$subsample,
+                 hp$xgb$colsample_bytree, hp$xgb$lambda, hp$xgb$rondas),
+  svm  = sprintf("cost = %s, gamma = %s, epsilon = %s", hp$svm$cost, hp$svm$gamma, hp$svm$epsilon),
+  nnet = sprintf("%s neuronas, decay = %s", hp$nnet$size, hp$nnet$decay))
+
+mejores |> left_join(cerca, by = "familia") |> arrange(rmse_cv) |>
+  transmute(Familia = familia, `Configuración` = describe[familia],
+            `RMSE CV` = f4(rmse_cv), SE = f4(se),
+            `Configuraciones a < 1 SE` = paste(dentro_1se, "de", total)) |>
+  kable()
+```
+
+Algunas configuraciones óptimas quedaron en el borde de su grilla: el nodo mínimo del Random Forest, la profundidad de XGBoost, el `cost` del SVM y el `decay` de la red. No se ampliaron las grillas porque, como muestra la última columna, muchas configuraciones quedan a menos de un error estándar de la mejor. La superficie es plana, y extender el rango costaría horas de cómputo para ganar diferencias menores que el ruido de la validación cruzada.
+
+## Stacking
+
+El stacking combina las predicciones fuera de pliegue de los cinco modelos con pesos no negativos que suman 1. Los pesos minimizan el error cuadrático y se obtienen con programación cuadrática (`quadprog`). Las restricciones evitan pesos negativos, que darían una combinación difícil de interpretar y propensa a sobreajustar cuando los modelos están muy correlacionados.
+
+Para que el RMSE de validación del stacking sea honesto, sus pesos también se validan: para cada pliegue $k$, los pesos se estiman con los otros 9 pliegues y se aplican al pliegue $k$. Los pesos finales, que se usan en la prueba, se estiman con todo el entrenamiento.
+
+```{r}
+#| label: p4-pesos
+pesos |> mutate(peso = round(peso, 3)) |> arrange(desc(peso)) |>
+  kable(col.names = c("Modelo", "Peso"), caption = "Pesos finales del stacking")
+```
+
+```{r}
+#| label: p4-correlacion
+# Correlación de las predicciones fuera de pliegue
+pred_oof |> select(enet, rf, xgb, svm, nnet) |> cor() |> round(3) |> kable()
+```
+
+Random Forest y XGBoost se llevan casi todo el peso, y el SVM aporta un poco. El elastic net y la red neuronal reciben peso 0: sus errores son mayores y su información ya está en los otros. Aunque RF y XGBoost son ambos ensambles de árboles, sus predicciones no son idénticas (correlación `r f3(cor(pred_oof$rf, pred_oof$xgb))`): uno promedia árboles independientes y el otro corrige errores en secuencia, y combinarlos reduce algo de varianza.
+
+## Resumen de la validación cruzada
+
+```{r}
+#| label: p4-cv-tabla
+etiq <- c(stack = "Stacking", rf = "Random Forest", xgb = "XGBoost", promedio = "Promedio simple",
+          svm = "SVM", enet = "Elastic net", nnet = "Red neuronal")
+cv_mod |> transmute(Modelo = etiq[modelo], `RMSE CV` = f4(rmse_cv), SE = f4(se),
+                    `Mejora vs línea base` = pct(mejora_pct)) |>
+  kable()
+```
+
+```{r}
+#| label: p4-cv-pares
+# Diferencias pareadas por pliegue respecto al stacking (positivo = peor que el stacking)
+cv_pl |> pivot_longer(-c(pliegue, stack), names_to = "modelo", values_to = "rmse") |>
+  mutate(dif = rmse - stack) |>
+  group_by(modelo) |>
+  summarise(dif_media = mean(dif), se = sd(dif) / sqrt(n()),
+            pliegues_gana_stack = sum(dif > 0), .groups = "drop") |>
+  arrange(dif_media) |>
+  mutate(modelo = etiq[modelo], across(c(dif_media, se), f4)) |>
+  kable(col.names = c("Modelo", "Diferencia media", "SE", "Pliegues en que gana el stacking (de 10)"))
+```
+
+```{r}
+#| label: p4-cv-grafica
+#| fig-width: 7
+#| fig-height: 4
+cv_pl |> pivot_longer(-pliegue, names_to = "modelo", values_to = "rmse") |>
+  mutate(modelo = fct_reorder(etiq[modelo], rmse)) |>
+  ggplot(aes(modelo, rmse)) +
+  geom_line(aes(group = pliegue), colour = "grey75") +
+  geom_point(aes(group = pliegue), colour = "grey55", size = 1) +
+  stat_summary(fun = mean, geom = "point", colour = "firebrick", size = 3) +
+  labs(x = NULL, y = "RMSE de validación", title = "RMSE por pliegue (punto rojo = media)") +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+Las líneas grises unen el mismo pliegue entre modelos. La variación entre pliegues es mayor que la diferencia entre los tres mejores modelos, pero el orden se repite en casi todos los pliegues. Por eso las diferencias pareadas son más informativas que comparar intervalos por separado.
+
+## Prueba de los modelos con el conjunto de test
+
+Los cinco modelos se reentrenaron con todo el entrenamiento, con las variables construidas sobre todo train y aplicadas a la prueba, y los hiperparámetros elegidos arriba. Se evaluaron una sola vez junto con las predicciones guardadas del SVM de la parte 2 y del ridge de la parte 3, sobre los mismos `r nrow(pred_te)` juegos.
+
+### Métricas de regresión
+
+```{r}
+#| label: p4-test-tabla
+v <- \(m, col) test_res[[col]][test_res$modelo == m]
+test_res |>
+  transmute(Modelo = modelo, RMSE = f4(RMSE),
+            `IC 95%` = if_else(is.na(ic_inf), "", sprintf("[%s, %s]", f4(ic_inf), f4(ic_sup))),
+            MAE = f4(MAE), `R² fuera de muestra` = f3(R2_oos),
+            Spearman = if_else(is.na(spearman), "", f3(spearman)),
+            Sesgo = f4(sesgo),
+            `Pendiente de calibración` = if_else(is.na(pendiente_calib), "", f3(pendiente_calib)),
+            `Mejora vs línea base` = pct(mejora_pct)) |>
+  kable()
+```
+
+El intervalo es un bootstrap de 2000 remuestreos del conjunto de prueba (semilla 123). El R² fuera de muestra se calcula respecto a la línea base de la media de train: $1 - (RMSE / RMSE_{base})^2$.
+
+```{r}
+#| label: p4-test-grafica
+#| fig-width: 7
+#| fig-height: 4.5
+test_res |> filter(modelo != "Línea base") |>
+  mutate(parte = if_else(str_detect(modelo, "p4"), "Parte 4", "Partes 2 y 3"),
+         modelo = fct_reorder(modelo, -RMSE)) |>
+  ggplot(aes(RMSE, modelo, colour = parte)) +
+  geom_vline(xintercept = v("Línea base", "RMSE"), linetype = 2, colour = "grey50") +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup)) +
+  annotate("text", x = v("Línea base", "RMSE"), y = 0.6, label = "línea base", hjust = 1.05,
+           size = 3, colour = "grey40") +
+  scale_colour_manual(values = c("Parte 4" = "steelblue", "Partes 2 y 3" = "grey45")) +
+  labs(x = "RMSE de prueba (IC 95% bootstrap)", y = NULL, colour = NULL)
+```
+
+### Diferencias pareadas
+
+Los intervalos de la gráfica se traslapan, pero eso no significa que los modelos empaten. Todos se evalúan sobre los mismos juegos, y sus errores están muy correlacionados. La comparación correcta es el bootstrap **pareado**: en cada remuestreo se calcula la diferencia de RMSE entre dos modelos sobre los mismos juegos.
+
+```{r}
+#| label: p4-test-pares
+p <- \(a, b, col) pares[[col]][pares$A == a & pares$B == b]
+pares |> transmute(`Modelo A` = A, `Modelo B` = B, `Diferencia (A − B)` = f4(dif),
+                   `IC 95%` = sprintf("[%s, %s]", f4(ic_inf), f4(ic_sup)),
+                   `P(A mejor)` = f3(prob_A_mejor)) |>
+  kable()
+```
+
+- **Stacking frente al mejor modelo anterior (SVM de la parte 2):** el error baja `r f4(-p("Stacking (p4)", "SVM (parte 2)", "dif"))`, con IC [`r f4(p("Stacking (p4)", "SVM (parte 2)", "ic_inf"))`, `r f4(p("Stacking (p4)", "SVM (parte 2)", "ic_sup"))`]. El intervalo no incluye el cero.
+- **Stacking frente a XGBoost solo:** la diferencia es `r f4(p("Stacking (p4)", "XGBoost (p4)", "dif"))` y su intervalo sí incluye el cero. XGBoost solo es una alternativa más simple que rinde prácticamente igual.
+- **SVM de la parte 4 frente al de la parte 2:** es el mismo tipo de modelo, y mejora `r f4(-p("SVM (p4)", "SVM (parte 2)", "dif"))` solo por las variables nuevas. Lo mismo pasa con el elastic net frente al ridge de la parte 3 (`r f4(-p("Elastic net (p4)", "Ridge (parte 3)", "dif"))`). Esto separa las dos fuentes de mejora: **una parte viene de las variables y otra de los ensambles.**
+
+### Clasificación en tres clases (terciles)
+
+Como en la parte 3, el rating se clasifica en bajo, medio y alto con los terciles de train, tanto para el valor real como para el predicho.
+
+```{r}
+#| label: p4-terciles
+cortes <- quantile(pred_oof$rating, c(1/3, 2/3))
+clase_obs <- cut(pred_te$rating, c(-Inf, cortes, Inf), labels = c("Bajo", "Medio", "Alto"))
+tni <- max(prop.table(table(clase_obs)))  # tasa de no información
+
+test_res |> filter(modelo != "Línea base") |>
+  transmute(Modelo = modelo, Exactitud = f3(exactitud), Kappa = f3(kappa),
+            `Sensibilidad alto` = f3(sens_alto), `Sensibilidad bajo` = f3(sens_bajo)) |>
+  kable()
+```
+
+La tasa de no información (predecir siempre la clase más frecuente) es `r f3(tni)`. El stacking llega a `r f3(v("Stacking (p4)", "exactitud"))` y XGBoost a `r f3(v("XGBoost (p4)", "exactitud"))`, contra `r f3(v("SVM (parte 2)", "exactitud"))` del SVM de la parte 2. En esta tarea gana XGBoost: también tiene el mayor kappa (`r f3(v("XGBoost (p4)", "kappa"))`) y la mejor sensibilidad en la clase baja (`r f3(v("XGBoost (p4)", "sens_bajo"))`). Sus predicciones están menos comprimidas que las del stacking (pendiente de calibración `r f3(v("XGBoost (p4)", "pendiente_calib"))` contra `r f3(v("Stacking (p4)", "pendiente_calib"))`), y por eso cruzan más seguido los cortes entre clases. El Random Forest, que pesa casi la mitad del stacking, es el más comprimido (`r f3(v("Random Forest (p4)", "pendiente_calib"))`). El kappa sigue siendo bajo para todos: separar los juegos en tres clases a partir de sus metadatos sigue siendo difícil.
+
+### Calibración
+
+```{r}
+#| label: p4-calibracion
+#| fig-width: 7
+#| fig-height: 4.5
+calib <- pred_te |> select(id, rating, `Stacking (p4)` = stack) |>
+  left_join(select(pred_p2, id, `SVM (parte 2)` = pred_svm), by = "id") |>
+  pivot_longer(-c(id, rating), names_to = "modelo", values_to = "pred") |>
+  group_by(modelo) |> mutate(decil = ntile(pred, 10)) |>
+  group_by(modelo, decil) |>
+  summarise(pred = mean(pred), obs = mean(rating), .groups = "drop")
+ggplot(calib, aes(pred, obs, colour = modelo)) +
+  geom_abline(linetype = 2, colour = "grey50") +
+  geom_line() + geom_point() +
+  coord_equal() +
+  labs(x = "Rating predicho (media por decil de predicción)", y = "Rating observado (media)",
+       colour = NULL, title = "Calibración en prueba")
+```
+
+Ambos modelos están bien calibrados en promedio (sesgo cercano a cero), y la curva del stacking cubre un rango más amplio: separa mejor los juegos. Aun así, la pendiente de calibración del stacking es `r f3(v("Stacking (p4)", "pendiente_calib"))`. Una pendiente mayor que 1 indica que las predicciones están comprimidas hacia la media: cuando el modelo predice un juego algo arriba del promedio, el juego real suele estar todavía más arriba. Es el comportamiento esperado de un modelo con R² bajo que minimiza el error cuadrático.
+
+### Subgrupos
+
+```{r}
+#| label: p4-subgrupos
+subgrupos |> transmute(Grupo = grupo, Juegos = n, `Línea base` = f3(base),
+                       `SVM (parte 2)` = f3(p2_svm), `Stacking (p4)` = f3(stack),
+                       `Sesgo stacking` = f3(sesgo_stack), `Sesgo SVM p2` = f3(sesgo_p2_svm)) |>
+  kable(caption = "RMSE de prueba por subgrupo (sesgo = predicho − observado)")
+```
+
+- **Estudios sin historial.** Los `r subgrupos$n[subgrupos$grupo == "Desarrollador no visto"]` juegos de prueba con un desarrollador que no aparece en train son los más difíciles: para ellos, `te_dev` vale la media global y el modelo pierde su variable principal. Aun así, el stacking mejora frente al SVM de la parte 2 en este grupo.
+- **Los extremos.** En los juegos del tercil bajo, todos los modelos sobreestiman el rating, y en los del tercil alto lo subestiman, por unos 0.3 puntos. Es la compresión hacia la media vista en la calibración. Con estas variables no hay forma de anticipar que un juego será excepcional o un fracaso.
+
+## Interpretación del modelo
+
+Para interpretar se usan los valores SHAP del XGBoost final, calculados sobre la prueba. El valor SHAP de una variable en un juego es cuánto mueve esa variable la predicción respecto a la predicción media. Su valor absoluto medio mide la importancia global. Se usa XGBoost porque su SHAP es exacto y rápido de calcular, y porque es uno de los dos modelos con más peso en el stacking.
+
+```{r}
+#| label: p4-shap-grupos
+#| fig-width: 7
+#| fig-height: 3.5
+shap_gr |> mutate(grupo = fct_reorder(grupo, shap_medio_abs)) |>
+  ggplot(aes(shap_medio_abs, grupo)) +
+  geom_col(fill = "steelblue") +
+  labs(x = "SHAP medio absoluto (puntos de rating)", y = NULL,
+       title = "Importancia por grupo de variables",
+       subtitle = "SHAP del grupo = suma de los SHAP de sus variables en cada juego")
+```
+
+```{r}
+#| label: p4-shap-variables
+#| fig-width: 7
+#| fig-height: 5.5
+shap_var |> slice_max(shap_medio_abs, n = 20) |>
+  mutate(variable = fct_reorder(variable, shap_medio_abs),
+         efecto = case_when(direccion > 0.3 ~ "Sube con la variable",
+                            direccion < -0.3 ~ "Baja con la variable",
+                            TRUE ~ "No monótono")) |>
+  ggplot(aes(shap_medio_abs, variable, fill = efecto)) +
+  geom_col() +
+  scale_fill_manual(values = c("Sube con la variable" = "steelblue",
+                               "Baja con la variable" = "firebrick",
+                               "No monótono" = "grey60")) +
+  labs(x = "SHAP medio absoluto", y = NULL, fill = NULL,
+       title = "Las 20 variables más importantes") +
+  theme(legend.position = "bottom")
+```
+
+La dirección es la correlación entre el valor de la variable y su SHAP: positiva si valores altos de la variable suben la predicción.
+
+- **Los estudios son lo más importante.** `te_dev` y `te_pub` son las dos variables principales. Saber quién hizo y quién publicó el juego es la mejor pista de su rating, y era justo la información que las partes anteriores perdían con el umbral de 30 juegos.
+- **El texto es la tercera variable.** El puntaje de la descripción y el nombre aporta casi tanto como el editor. Es información que antes no se usaba.
+- **El año tiene un efecto curvo** (`anio_z` y `anio_z2`), como se vio en el análisis exploratorio de la parte 1.
+- **Plataformas y géneros concretos:** estar en Nintendo Switch sube la predicción, y ser de acción o de estrategia, estar en PC o tener muchos géneros la bajan. Las secuelas tienen ratings más altos: si un juego tiene segunda parte, el primero probablemente gustó.
+
+```{r}
+#| label: p4-shap-dependencia
+#| fig-width: 9
+#| fig-height: 3.5
+# Gráficas de dependencia: requieren el modelo y las variables en Data/Cache (se generan con R/p4_03_final.R)
+if (file.exists(ruta_c("p4_xgb_final.json")) && file.exists(ruta_c("p4_final.rds"))) {
+  library(xgboost)
+  m_xgb <- xgb.load(ruta_c("p4_xgb_final.json"))
+  Fin   <- readRDS(ruta_c("p4_final.rds"))
+  S <- predict(m_xgb, xgb.DMatrix(Fin$X_va), predcontrib = TRUE)
+  S <- S[, colnames(S) != "(Intercept)" & colnames(S) != "BIAS"]
+  colnames(S) <- colnames(Fin$X_va)
+  vars <- c("te_dev", "texto", "anio_z")
+  map_dfr(vars, \(x) tibble(variable = x, valor = Fin$X_va[, x], shap = S[, x])) |>
+    mutate(variable = factor(variable, vars)) |>
+    ggplot(aes(valor, shap)) +
+    geom_point(alpha = 0.15, size = 0.7) +
+    geom_smooth(se = FALSE, colour = "firebrick", method = "gam", formula = y ~ s(x)) +
+    facet_wrap(~ variable, scales = "free_x") +
+    labs(x = "Valor de la variable", y = "SHAP (puntos de rating)",
+         title = "Cómo cambia la predicción con cada variable")
+} else {
+  cat("Data/Cache no está disponible: ejecuta R/p4_03_final.R para generar estas gráficas.\n")
+}
+```
+
+Los valores SHAP explican **el modelo**, no el mundo. Que `te_dev` sea importante dice que el modelo usa el historial del estudio para predecir, no que cambiar de estudio cause un mejor rating.
+
+## Limitaciones
+
+1. **La mayor parte de la variación no se explica.** El R² fuera de muestra es `r f3(v("Stacking (p4)", "R2_oos"))`: los metadatos (plataformas, géneros, estudios, año, texto) explican alrededor de una quinta parte de la variación del rating. El resto depende de la calidad del juego, que no está en los datos.
+2. **Predicciones comprimidas.** Los juegos excelentes y los muy malos se predicen cerca de la media. Para usos que buscan identificar extremos, el modelo sirve para ordenar (Spearman `r f3(v("Stacking (p4)", "spearman"))`), pero no para dar el valor exacto.
+3. **Estudios nuevos.** Para un estudio sin historial, el modelo pierde su variable principal y el error sube.
+4. **Muestra seleccionada.** El conjunto contiene los 10 mil juegos más populares de RAWG. Las conclusiones no se trasladan sin más a juegos poco conocidos, cuyo rating depende de muy pocas reseñas.
+5. **El conjunto de prueba ya se había usado.** Esta parte lo usó una sola vez, pero es el mismo conjunto con el que se evaluaron las partes 1 a 3. Al elegir el mejor modelo entre todas las partes, la estimación del ganador queda ligeramente optimista. La validación cruzada (`r f4(cv_mod$rmse_cv[cv_mod$modelo == "stack"])`) coincide con el resultado de prueba (`r f4(v("Stacking (p4)", "RMSE"))`), lo que indica que el sesgo es pequeño.
+6. **Bordes de la grilla.** Algunos hiperparámetros óptimos quedaron en el extremo de su rango. Por lo plano de la superficie, la ganancia esperada de ampliarlo es menor que el error estándar.
+
+## Trabajo futuro
+
+- **Recalibración.** Ajustar una recta sobre las predicciones fuera de pliegue del stacking (pendiente e intercepto, no solo pesos que suman 1) podría corregir parte de la compresión. Debe elegirse con train, no con la prueba.
+- **Representaciones de texto más ricas.** Por ejemplo, *embeddings* de palabras o de oraciones en lugar de TF-IDF, que capturan sinónimos y contexto.
+- **Boosting con categóricas nativas.** CatBoost implementa una codificación por objetivo ordenada que evita la fuga sin la validación interna. LightGBM es más rápido para explorar grillas más amplias.
+- **Validación cruzada repetida.** Para confirmar el orden entre RF, XGBoost y el stacking, cuyas diferencias son de milésimas.
+- **Ponderar por número de reseñas.** El rating de un juego con pocas reseñas es más ruidoso. Si los datos lo incluyen, ponderar por esa cantidad daría menos peso a los ratings menos fiables.
+
+## Conclusiones
+
+1. **La parte 4 rompe el techo de las partes anteriores.** El stacking logra un RMSE de prueba de `r f4(v("Stacking (p4)", "RMSE"))`, `r pct(v("Stacking (p4)", "mejora_pct"))` mejor que la línea base, frente a `r f4(v("SVM (parte 2)", "RMSE"))` (`r pct(v("SVM (parte 2)", "mejora_pct"))`) del SVM de la parte 2. La diferencia pareada es `r f4(p("Stacking (p4)", "SVM (parte 2)", "dif"))`, con un intervalo que no incluye el cero. El R² fuera de muestra pasa de `r f3(v("SVM (parte 2)", "R2_oos"))` a `r f3(v("Stacking (p4)", "R2_oos"))`.
+2. **La mejora viene de dos fuentes.** Las variables nuevas mejoran a todos los modelos: el mismo SVM baja de `r f4(v("SVM (parte 2)", "RMSE"))` a `r f4(v("SVM (p4)", "RMSE"))`, y el elastic net queda por debajo del ridge de la parte 3. Los ensambles de árboles añaden el resto, porque capturan interacciones que los modelos lineales y el SVM no aprovechan.
+3. **Las variables decisivas son el historial de los estudios y el texto.** La codificación por objetivo de desarrolladores y editores recupera la información de la larga cola de estudios pequeños, y el puntaje de texto aprovecha la descripción. Las tres son las variables más importantes del modelo.
+4. **El stacking y XGBoost empatan en la práctica.** El stacking gana por `r f4(-p("Stacking (p4)", "XGBoost (p4)", "dif"))`, una diferencia que no se distingue del ruido. Además, XGBoost está mejor calibrado (pendiente `r f3(v("XGBoost (p4)", "pendiente_calib"))`) y clasifica mejor en terciles. Por eso **XGBoost es el modelo recomendado**: es más simple de mantener y de explicar, y sus predicciones son menos conservadoras. El stacking queda como la opción de menor error cuadrático.
+5. **Hacerlo sin fuga importa.** Construir las variables dentro de cada pliegue, calcular fuera de pliegue las que usan el objetivo y corregir `exper_*` hace que la validación cruzada (`r f4(cv_mod$rmse_cv[cv_mod$modelo == "stack"])`) anticipe bien el error de prueba (`r f4(v("Stacking (p4)", "RMSE"))`).
+6. **El límite ahora es la información.** Con un R² cercano a 0.2, predecir el rating a partir de metadatos tiene un techo claro. Para avanzar más hacen falta datos que reflejen la calidad del juego, no modelos más complejos.
+
+# Apéndice: código de la parte 4
+
+```{r}
+#| label: p4-codigo-funciones
+#| eval: false
+#| code-fold: true
+#| code-summary: "R/p4_funciones.R"
+#| file: ../R/p4_funciones.R
+```
+
+```{r}
+#| label: p4-codigo-01
+#| eval: false
+#| code-fold: true
+#| code-summary: "R/p4_01_caracteristicas.R"
+#| file: ../R/p4_01_caracteristicas.R
+```
+
+```{r}
+#| label: p4-codigo-02
+#| eval: false
+#| code-fold: true
+#| code-summary: "R/p4_02_ajuste.R"
+#| file: ../R/p4_02_ajuste.R
+```
+
+```{r}
+#| label: p4-codigo-03
+#| eval: false
+#| code-fold: true
+#| code-summary: "R/p4_03_final.R"
+#| file: ../R/p4_03_final.R
+```
+
+## Información de la sesión
+
+```{r}
+#| label: p4-sesion
+sessionInfo()
+```

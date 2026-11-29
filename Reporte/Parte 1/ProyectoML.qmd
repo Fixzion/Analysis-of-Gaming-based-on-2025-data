@@ -1005,14 +1005,32 @@ Se usa una partición aleatoria simple 80/20 con semilla fija, de modo que los c
 ```{r}
 #| label: split
 set.seed(123)
-
-n <- nrow(df_modelo)
-idx_train <- sample(n, size = floor(0.8 * n))
+idx_train <- createDataPartition(df_modelo$rating, p = 0.8, list = FALSE)[, 1]
 
 train <- df_modelo[idx_train, ]
 test  <- df_modelo[-idx_train, ]
 
 c(train = nrow(train), test = nrow(test))
+```
+
+#### Verificación del split contra la parte 2
+
+La parte 2 genera los archivos de ingeniería de características con el mismo split. Si ya existen, se comprueba que los juegos coincidan; si no (por ejemplo, al ejecutar el proyecto desde cero, donde la parte 1 va primero), la verificación se omite y se hace en la parte 2.
+
+```{r}
+#| label: verificacion-split-p2
+ruta_fe_train <- here("Data", "Processed", "gaming_2025_fe_train.csv")
+ruta_fe_test  <- here("Data", "Processed", "gaming_2025_fe_test.csv")
+
+if (file.exists(ruta_fe_train) && file.exists(ruta_fe_test)) {
+  ids_train_p2 <- read_csv(ruta_fe_train, col_select = id, show_col_types = FALSE)$id
+  ids_test_p2  <- read_csv(ruta_fe_test,  col_select = id, show_col_types = FALSE)$id
+  print(c(mismo_train = identical(train$id, ids_train_p2),
+          mismo_test  = identical(test$id,  ids_test_p2)))
+  stopifnot(identical(train$id, ids_train_p2), identical(test$id, ids_test_p2))
+} else {
+  message("Archivos de la parte 2 no encontrados: la verificación se hará en la parte 2.")
+}
 ```
 
 #### Verificación del split
@@ -1051,9 +1069,20 @@ Para elegir hiperparámetros (cp en el árbol; C, epsilon y gamma en el SVR; *k*
 ```{r}
 #| label: folds
 set.seed(123)
-folds <- sample(rep(1:10, length.out = nrow(train)))
+index_cv    <- createFolds(train$rating, k = 10, list = TRUE, returnTrain = TRUE)
+indexOut_cv <- lapply(index_cv, \(i) setdiff(seq_len(nrow(train)), i))
 
-table(folds)
+sapply(indexOut_cv, length)
+```
+
+#### Verificación de pliegues
+
+```{r}
+# Cada juego de train aparece exactamente una vez en un pliegue de validación
+all(sort(unlist(indexOut_cv)) == seq_len(nrow(train)))
+
+# Rating medio por pliegue de validación: debe coincidir con la parte 2
+sapply(indexOut_cv, \(i) round(mean(train$rating[i]), 3))
 ```
 
 ### Modelado
@@ -1070,10 +1099,6 @@ Los hiperparámetros se eligen con validación cruzada de 10 pliegues dentro de 
 #| label: config-caret
 formula_modelo <- rating ~ anio + suggestions_count +
   platforms + genres + developers + publishers
-
-# Mismos pliegues del Split, en el formato que espera caret
-index_cv    <- lapply(1:10, \(k) which(folds != k))
-indexOut_cv <- lapply(1:10, \(k) which(folds == k))
 
 ctrl <- trainControl(
   method   = "cv",
@@ -1186,25 +1211,25 @@ rpart.plot(
 
 #### Interpretación del árbol
 
-El árbol tiene 12 hojas y varias de sus ramas llegaron a la profundidad máxima permitida (4 niveles). En el gráfico, cada nodo muestra el `rating` promedio de los juegos de entrenamiento que caen en él (redondeado a un decimal, por lo que "4" equivale a 4.0), el número de juegos y el porcentaje del entrenamiento. En cada corte, la rama izquierda corresponde a los casos que cumplen la condición.
+El árbol tiene `r sum(modelo_tree$frame$var == "<leaf>")` hojas, y todas sus ramas llegan a la profundidad máxima permitida (4 niveles). En el gráfico, cada nodo muestra el `rating` promedio de los juegos de entrenamiento que caen en él (redondeado a un decimal, por lo que "4" equivale a 4.0), el número de juegos y el porcentaje del entrenamiento. En cada corte, la rama izquierda corresponde a los casos que cumplen la condición.
 
 **Variables que intervienen**
 
-- **`genres`:** es el primer corte, es decir, la división que más reduce el error. Separa los juegos en dos grupos de géneros de tamaño parecido: uno con rating promedio de 3.8 (49% de los juegos) y otro de 4.0 (51%). Vuelve a aparecer en un nodo más profundo, con un efecto pequeño.
-- **`publishers`:** aparece tres veces y siempre en el mismo sentido: el grupo de editores que incluye nombres como Atari, Atlus o Bethesda obtiene ratings más altos que el grupo que incluye a 2K (4.0 frente a 3.8, 4.2 frente a 3.9 y 4.0 frente a 3.9).
-- **`anio`:** aparece en tres cortes, con efectos que dependen del grupo. En los juegos del grupo de géneros de 3.8, los lanzados antes de 2007 tienen más rating (4.0) que los posteriores (3.8). En otro grupo ocurre algo parecido con el corte de 2005 (4.0 antes y 3.9 después). Sin embargo, en el grupo de mayor rating, los juegos anteriores a 1991 tienen rating más bajo (3.8) que los posteriores (4.1). Esto es coherente con la relación no lineal entre año y rating que mostró el EDA.
-- **`platforms`:** separa grupos de plataformas en tres cortes de nivel inferior, con diferencias de 0.1 a 0.2 puntos y agrupaciones distintas en cada rama, por lo que no hay un patrón único.
+- **`genres`:** es el primer corte, es decir, la división que más reduce el error. Separa los juegos en dos grupos de géneros de tamaño parecido: uno con rating promedio de 3.8 (51% de los juegos) y otro de 4.0 (49%). Vuelve a aparecer en tres cortes del último nivel, con diferencias de 0.1 a 0.3 puntos.
+- **`anio`:** aparece en dos cortes y siempre en el mismo sentido: los juegos más antiguos tienen mejor rating. En el primer grupo de géneros, los lanzados antes de 2006 promedian 4.0 frente a 3.8 de los posteriores, y en otra rama los anteriores a 2005 promedian 4.0 frente a 3.9. Una explicación posible (no comprobada) es de selección: un juego antiguo que sigue entre los 10 mil más populares suele ser un clásico bien valorado.
+- **`publishers`:** aparece en tres cortes. En dos de ellos, el grupo de editores que incluye a Atari y Bethesda obtiene más rating que el que incluye a 2K (4.0 frente a 3.8 y 4.0 frente a 3.9). En el tercero, entre los juegos anteriores a 2006, un grupo que incluye a 2K Games y Activision llega a 4.1 frente a 3.9. Los grupos de editores cambian en cada corte, así que no hay un único efecto del editor.
+- **`platforms`:** aparece en cuatro cortes de los niveles inferiores, con diferencias de 0.1 a 0.2 puntos. En dos de ellos, el grupo que incluye Game Boy Advance tiene más rating (4.1 frente a 3.9), pero las agrupaciones son distintas en cada rama, por lo que no hay un patrón único.
 - **`suggestions_count`:** no aparece en ningún corte, así que, con esta configuración, no aporta a la predicción.
 
 **Grupos extremos**
 
-- **Rating más bajo (3.8):** el grupo más grande del árbol, con 2,381 juegos (33% del entrenamiento): género del primer grupo, lanzados en 2007 o después, de editores del grupo de 2K y en plataformas del grupo de Mac. Es el perfil más común y el de menor rating.
-- **Rating más alto (4.1 a 4.2):** destacan dos hojas. La más grande tiene 1,092 juegos (15%): géneros del segundo grupo, editores del grupo de Atlus/Bethesda, plataformas del grupo de Game Boy Advance y lanzados en 1991 o después. La de mayor rating (4.2) es muy pequeña: 49 juegos (1%).
+- **Rating más bajo (3.8):** el grupo más grande del árbol, con 2,559 juegos (36% del entrenamiento): géneros del primer grupo, lanzados en 2006 o después, de editores del grupo de 2K y en plataformas del grupo de Mac. Es el perfil más común y el de menor rating.
+- **Rating más alto (4.1):** cinco hojas llegan a 4.1. La más grande tiene 902 juegos (13%): géneros del segundo grupo, editores del grupo de Atari, Atlus y Bethesda, plataformas del grupo de Game Boy Advance y un subgrupo de géneros de acción. Las otras cuatro son pequeñas (33, 100, 125 y 365 juegos).
 
 **Alcance y precauciones**
 
-- Las predicciones del árbol están en un rango estrecho (3.8 a 4.2) frente a una desviación estándar de 0.34, lo que confirma la señal débil que ya mostró el EDA. Las diferencias entre grupos son de entre 0.1 y 0.4 puntos.
-- Varias hojas tienen muy pocos juegos (28, 48, 49 y 105), por lo que sus promedios son poco estables y no conviene interpretarlos de forma individual.
+- Las predicciones del árbol están en un rango estrecho (3.8 a 4.1) frente a una desviación estándar de `r round(sd(train$rating), 2)` en el entrenamiento, lo que confirma la señal débil que ya mostró el EDA.
+- Varias hojas tienen muy pocos juegos (33, 43, 76 y 100), por lo que sus promedios son poco estables y no conviene interpretarlos de forma individual.
 - El tamaño del árbol se fijó a mano (profundidad máxima y `cp`) y no se eligió por validación cruzada, de modo que es una descripción interpretable de patrones en el entrenamiento y no necesariamente el árbol óptimo.
 - Las relaciones son asociaciones observadas en los datos y no implican causalidad. La capacidad predictiva del modelo se evalúa en la sección de evaluación con el conjunto de prueba.
 
@@ -1233,9 +1258,11 @@ folds_usar <- 1:3
 
 cv_svr <- function(cost, gamma, epsilon = 0.2) {
   errores <- sapply(folds_usar, \(k) {
+    tr <- train[index_cv[[k]], ]
+    va <- train[indexOut_cv[[k]], ]
     m <- svm(
       formula_modelo,
-      data      = train[folds != k, ],
+      data      = tr,
       type      = "eps-regression",
       kernel    = "radial",
       cost      = cost,
@@ -1243,7 +1270,7 @@ cv_svr <- function(cost, gamma, epsilon = 0.2) {
       epsilon   = epsilon,
       cachesize = 500
     )
-    rmse(train$rating[folds == k], predict(m, train[folds == k, ]))
+    rmse(va$rating, predict(m, va))
   })
   mean(errores)
 }
@@ -1289,11 +1316,87 @@ modelo_svm <- svm(
   cachesize = 500
 )
 
-# Número de vectores de soporte (de 7,170 observaciones)
+# Número de vectores de soporte (de 7,171 observaciones)
 modelo_svm$tot.nSV
 ```
 
 ## Evaluación de los modelos
+
+Las cifras del texto de esta sección se calculan en línea a partir de los resultados, para que el texto no pueda desincronizarse del código. Las funciones auxiliares solo dan formato y arman tablas; no ajustan nada.
+
+```{r}
+#| label: aux-texto
+f2  <- \(x) formatC(x, format = "f", digits = 2)
+f3  <- \(x) formatC(x, format = "f", digits = 3)
+f4  <- \(x) formatC(x, format = "f", digits = 4)
+pct <- \(x) paste0(formatC(100 * x, format = "f", digits = 1), "%")
+mil <- \(x) formatC(x, format = "d", big.mark = ",")
+cuenta <- \(x, k) sum(x == k)
+prop   <- \(x, k) pct(mean(x == k))
+iqr    <- \(x) unname(diff(quantile(x, c(0.25, 0.75))))
+rango  <- \(x) diff(range(x))
+
+# Métricas globales de una matriz de confusión de caret
+globales <- function(cm) {
+  o <- cm$overall
+  tibble(
+    Métrica = c("Exactitud (*accuracy*)", "Tasa de no información (NIR)",
+                "p-valor (exactitud > NIR)", "Kappa", "p-valor de McNemar"),
+    Valor = c(sprintf("%s (IC 95%%: %s a %s)", f3(o[["Accuracy"]]),
+                      f3(o[["AccuracyLower"]]), f3(o[["AccuracyUpper"]])),
+              f3(o[["AccuracyNull"]]), format.pval(o[["AccuracyPValue"]], digits = 2),
+              f3(o[["Kappa"]]), format.pval(o[["McnemarPValue"]], digits = 2, eps = 2.2e-16)))
+}
+
+# Métricas por clase, con nombres en español
+por_clase <- function(cm) {
+  m <- c("Sensibilidad (recall)" = "Sensitivity", "Especificidad" = "Specificity",
+         "Valor predictivo positivo (precisión)" = "Pos Pred Value",
+         "Valor predictivo negativo" = "Neg Pred Value", "F1" = "F1",
+         "Prevalencia" = "Prevalence", "Tasa de detección" = "Detection Rate",
+         "Prevalencia de predicción" = "Detection Prevalence",
+         "Exactitud balanceada" = "Balanced Accuracy")
+  x <- t(round(cm$byClass[, m], 3))
+  dimnames(x) <- list(names(m), c("Bajo", "Medio", "Alto"))
+  x
+}
+
+# Aciertos y tipo de error: entre clases adyacentes o entre extremos (Bajo <-> Alto).
+# En caret, las filas de cm$table son la predicción y las columnas, la referencia.
+errores <- function(cm) {
+  t <- cm$table
+  err <- sum(t) - sum(diag(t))
+  ext <- t["Bajo", "Alto"] + t["Alto", "Bajo"]
+  list(aciertos = sum(diag(t)), errores = err, extremos = ext, adyacentes = err - ext)
+}
+
+# Tabla comparativa de clasificación para varios modelos
+comparar_cm <- function(cms) {
+  map_dfc(cms, \(cm) {
+    o <- cm$overall; b <- cm$byClass
+    c(mil(sum(diag(cm$table))), f3(o[["Accuracy"]]),
+      sprintf("%s a %s", f3(o[["AccuracyLower"]]), f3(o[["AccuracyUpper"]])),
+      format.pval(o[["AccuracyPValue"]], digits = 2), f3(o[["Kappa"]]),
+      paste(mil(rowSums(cm$table)), collapse = " / "),
+      paste(f3(b[, "Sensitivity"]), collapse = " / "),
+      f3(mean(b[, "F1"], na.rm = TRUE)), f3(mean(b[, "Balanced Accuracy"])))
+  }) |>
+    mutate(Métrica = c(sprintf("Aciertos (de %s)", mil(length(obs_clase))), "Exactitud",
+                       "IC 95% de la exactitud", "p-valor (exactitud > NIR)", "Kappa",
+                       "Predicciones en Bajo / Medio / Alto", "Sensibilidad Bajo / Medio / Alto",
+                       "F1 promedio", "Exactitud balanceada promedio"), .before = 1)
+}
+
+# Frase con las métricas de regresión de un modelo (usa evaluar(), definida abajo)
+reg_txt <- function(pred) {
+  r <- evaluar(pred, "")
+  sprintf("En `test`, el RMSE es %s frente a %s de la línea base (una mejora de %s), el MAE es %s y el R² es %s.",
+          f4(r$RMSE), f4(rmse_base), pct(r$mejora_RMSE_pct / 100), f4(r$MAE), f3(r$R2))
+}
+
+# Valor de una métrica por clase
+cl <- \(cm, clase, met) cm$byClass[paste("Class:", clase), met]
+```
 
 ### Regresión múltiple
 
@@ -1352,61 +1455,50 @@ round(cm_lm$byClass, 4)
 cm_lm
 ```
 
-**Clases utilizadas.** Los cortes de los terciles del entrenamiento son 3.80 y 4.08, de modo que las clases son Bajo (`rating` ≤ 3.80), Medio (entre 3.80 y 4.08) y Alto (\> 4.08). En `test` las clases observadas quedan casi balanceadas: 608 juegos Bajo (33.9%), 559 Medio (31.2%) y 626 Alto (34.9%), sobre 1,793 juegos.
+**Clases utilizadas.** Los cortes de los terciles del entrenamiento son `r f2(cortes[1])` y `r f2(cortes[2])`, de modo que las clases son Bajo (`rating` ≤ `r f2(cortes[1])`), Medio (entre `r f2(cortes[1])` y `r f2(cortes[2])`) y Alto (\> `r f2(cortes[2])`). En `test` las clases observadas quedan casi balanceadas: `r cuenta(obs_clase, "Bajo")` juegos Bajo (`r prop(obs_clase, "Bajo")`), `r cuenta(obs_clase, "Medio")` Medio (`r prop(obs_clase, "Medio")`) y `r cuenta(obs_clase, "Alto")` Alto (`r prop(obs_clase, "Alto")`), sobre `r mil(length(obs_clase))` juegos. La clase más frecuente es `r names(which.max(table(obs_clase)))`.
 
-**Distribución de las predicciones.** El modelo predice la clase Medio en 1,378 juegos (76.9%), Bajo en 271 (15.1%) y Alto en solo 144 (8.0%). Es el comportamiento esperado de una regresión con señal débil: sus predicciones se contraen hacia la media del `rating`, y casi todas caen en la clase central.
+**Distribución de las predicciones.** El modelo predice la clase Medio en `r mil(cuenta(pred_clase, "Medio"))` juegos (`r prop(pred_clase, "Medio")`), Bajo en `r cuenta(pred_clase, "Bajo")` (`r prop(pred_clase, "Bajo")`) y Alto en solo `r cuenta(pred_clase, "Alto")` (`r prop(pred_clase, "Alto")`). Es el comportamiento esperado de una regresión con señal débil: sus predicciones se contraen hacia la media del `rating`, y casi todas caen en la clase central.
 
-**Matriz de confusión**
+```{r}
+#| label: errores-lm
+e_lm <- errores(cm_lm)
+```
 
-| Predicción  Observado | Bajo | Medio | Alto |
-|-----------------------|------|-------|------|
-| **Bajo**              | 143  | 72    | 56   |
-| **Medio**             | 441  | 449   | 488  |
-| **Alto**              | 24   | 38    | 82   |
-
-Los aciertos están en la diagonal (143 + 449 + 82 = 674 de 1,793). Los errores se concentran en la fila de Medio: 441 juegos de rating bajo y 488 de rating alto fueron clasificados como Medio. De los 1,119 errores, 1,039 (93%) son entre clases adyacentes y solo 80 (7%) son entre extremos (Bajo clasificado como Alto o al revés). Es decir, cuando el modelo se equivoca, normalmente lo hace por una clase, lo que es coherente con la contracción hacia la media.
+**Matriz de confusión.** Los aciertos están en la diagonal: `r e_lm$aciertos` de `r mil(sum(cm_lm$table))` juegos. Los errores se concentran en la fila de Medio: `r cm_lm$table["Medio", "Bajo"]` juegos de rating bajo y `r cm_lm$table["Medio", "Alto"]` de rating alto fueron clasificados como Medio. De los `r mil(e_lm$errores)` errores, `r mil(e_lm$adyacentes)` (`r pct(e_lm$adyacentes / e_lm$errores)`) son entre clases adyacentes y solo `r e_lm$extremos` (`r pct(e_lm$extremos / e_lm$errores)`) son entre extremos (Bajo clasificado como Alto o al revés). Es decir, cuando el modelo se equivoca, normalmente lo hace por una clase, lo que es coherente con la contracción hacia la media.
 
 **Métricas globales**
 
-| Métrica | Valor | Lectura |
-|------------------------|------------------------|------------------------|
-| Exactitud (*accuracy*) | 0.376 (IC 95%: 0.353 a 0.399) | Acierta 3 de cada 8 juegos |
-| Tasa de no información (NIR) | 0.349 | Exactitud de predecir siempre la clase más frecuente (Alto) |
-| p-valor (exactitud \> NIR) | 0.0096 | Mejora estadísticamente significativa |
-| Kappa | 0.084 | Acuerdo "leve" por encima del azar (0 es azar y 1 es acuerdo perfecto) |
-| Prueba de McNemar | p \< 2.2e-16 | Los errores no son simétricos (sesgo hacia la clase Medio) |
+```{r}
+#| label: tabla-globales-lm
+#| echo: false
+knitr::kable(globales(cm_lm))
+```
 
-- La exactitud de 0.376 supera a la de predecir siempre la clase más frecuente (0.349) y a la del azar entre tres clases (0.333), y el intervalo de confianza excluye la NIR. Sin embargo, la ventaja es de solo unos 2.7 puntos porcentuales sobre la NIR, así que es significativa pero de poca importancia práctica.
-- El kappa de 0.084 confirma que el acuerdo con las clases reales es apenas superior al azar.
+- La exactitud de `r f3(cm_lm$overall[["Accuracy"]])` supera a la de predecir siempre la clase más frecuente (`r f3(cm_lm$overall[["AccuracyNull"]])`) y a la del azar entre tres clases (0.333), pero solo por `r f2(100 * (cm_lm$overall[["Accuracy"]] - cm_lm$overall[["AccuracyNull"]]))` puntos porcentuales. La prueba unilateral frente a la NIR da un p-valor de `r format.pval(cm_lm$overall[["AccuracyPValue"]], digits = 2)`, pero el intervalo de confianza del 95% (bilateral) todavía incluye la NIR, así que la evidencia de mejora es débil.
+- El kappa de `r f3(cm_lm$overall[["Kappa"]])` confirma que el acuerdo con las clases reales es apenas superior al azar.
 - La prueba de McNemar significativa señala que el patrón de errores es sistemáticamente asimétrico, algo que ya se veía en la matriz: el modelo manda hacia Medio a los juegos de los extremos.
 
 **Métricas por clase**
 
-| Métrica                               | Bajo  | Medio | Alto  |
-|---------------------------------------|-------|-------|-------|
-| Sensibilidad (recall)                 | 0.235 | 0.803 | 0.131 |
-| Especificidad                         | 0.892 | 0.247 | 0.947 |
-| Valor predictivo positivo (precisión) | 0.528 | 0.326 | 0.569 |
-| Valor predictivo negativo             | 0.695 | 0.735 | 0.670 |
-| F1                                    | 0.325 | 0.464 | 0.213 |
-| Prevalencia                           | 0.339 | 0.312 | 0.349 |
-| Tasa de detección                     | 0.080 | 0.250 | 0.046 |
-| Prevalencia de detección              | 0.151 | 0.769 | 0.080 |
-| Exactitud balanceada                  | 0.564 | 0.525 | 0.539 |
+```{r}
+#| label: tabla-clases-lm
+#| echo: false
+knitr::kable(por_clase(cm_lm))
+```
 
-- **Bajo y Alto:** el modelo los detecta poco (sensibilidad de 0.24 y 0.13) pero, cuando los predice, acierta bastante más que el azar: el 53% de los juegos que clasifica como Bajo y el 57% de los que clasifica como Alto lo son de verdad, frente a prevalencias de 34% y 35%. Es decir, las predicciones extremas son más informativas de lo que sugiere la exactitud global, pero son pocas (solo el 23% de las predicciones). La especificidad alta (0.89 y 0.95) es consecuencia de predecir rara vez estas clases y no un mérito del modelo.
-- **Medio:** su sensibilidad de 0.80 es engañosa. Se debe a que el modelo predice Medio con mucha frecuencia (77% de las veces), no a que distinga bien esa clase: la precisión es solo 0.33 (prácticamente la prevalencia de la clase) y la especificidad es 0.25.
-- **Resumen:** el F1 promedio de las tres clases es 0.334 y la exactitud balanceada promedio es 0.543, apenas por encima de 0.5 (azar). La clase con mejor F1 es Medio (0.464) y la peor es Alto (0.213), pero la diferencia refleja el sesgo hacia la clase central.
+- **Bajo y Alto:** el modelo los detecta poco (sensibilidad de `r f2(cl(cm_lm, "Bajo", "Sensitivity"))` y `r f2(cl(cm_lm, "Alto", "Sensitivity"))`) pero, cuando los predice, acierta bastante más que el azar: el `r pct(cl(cm_lm, "Bajo", "Pos Pred Value"))` de los juegos que clasifica como Bajo y el `r pct(cl(cm_lm, "Alto", "Pos Pred Value"))` de los que clasifica como Alto lo son de verdad, frente a prevalencias de `r pct(cl(cm_lm, "Bajo", "Prevalence"))` y `r pct(cl(cm_lm, "Alto", "Prevalence"))`. Es decir, las predicciones extremas son más informativas de lo que sugiere la exactitud global, pero son pocas (solo el `r pct(mean(pred_clase != "Medio"))` de las predicciones). La especificidad alta de estas clases es consecuencia de predecirlas rara vez y no un mérito del modelo.
+- **Medio:** su sensibilidad de `r f2(cl(cm_lm, "Medio", "Sensitivity"))` es engañosa. Se debe a que el modelo predice Medio con mucha frecuencia (`r prop(pred_clase, "Medio")` de las veces), no a que distinga bien esa clase: la precisión es solo `r f3(cl(cm_lm, "Medio", "Pos Pred Value"))` (prácticamente la prevalencia de la clase, `r f3(cl(cm_lm, "Medio", "Prevalence"))`) y la especificidad es `r f2(cl(cm_lm, "Medio", "Specificity"))`.
+- **Resumen:** el F1 promedio de las tres clases es `r f3(mean(cm_lm$byClass[, "F1"]))` y la exactitud balanceada promedio es `r f3(mean(cm_lm$byClass[, "Balanced Accuracy"]))`, apenas por encima de 0.5 (azar). La clase con mejor F1 es Medio y la peor es Alto, pero la diferencia refleja el sesgo hacia la clase central.
 
 **Limitaciones de esta evaluación**
 
-- La discretización en terciles descarta información: un error de 0.01 en el borde de un corte cuenta igual que uno de 1.0, y un juego de rating 3.81 y otro de 4.07 quedan en la misma clase. Por eso estas métricas son un complemento y no sustituyen a RMSE, MAE y R².
-- Los resultados dependen de los cortes elegidos (3.80 y 4.08), calculados con el entrenamiento. Con otros cortes cambiarían las cifras, aunque probablemente no la conclusión.
+- La discretización en terciles descarta información: un error de 0.01 en el borde de un corte cuenta igual que uno de 1.0, y dos juegos con ratings muy distintos dentro de la clase Medio quedan en la misma clase. Por eso estas métricas son un complemento y no sustituyen a RMSE, MAE y R².
+- Los resultados dependen de los cortes elegidos (`r f2(cortes[1])` y `r f2(cortes[2])`), calculados con el entrenamiento. Con otros cortes cambiarían las cifras, aunque probablemente no la conclusión.
 - La prueba de McNemar y el intervalo de confianza de la exactitud suponen observaciones independientes, algo razonable aquí, pero con tantos errores sistemáticos el p-valor de McNemar tiene poco valor adicional.
 
-**Conclusión provisional.** En el conjunto de prueba, la regresión múltiple clasifica correctamente el 37.6% de los juegos, una mejora pequeña pero significativa frente al 34.9% de la clase mayoritaria (kappa = 0.084). Su principal limitación es que contrae las predicciones hacia el rating medio: clasifica como Medio al 77% de los juegos, y por eso detecta mal los juegos de rating bajo y, sobre todo, alto. Esto coincide con el R² bajo del ajuste en entrenamiento (0.108).
+**Conclusión provisional.** En el conjunto de prueba, la regresión múltiple clasifica correctamente el `r pct(cm_lm$overall[["Accuracy"]])` de los juegos, apenas por encima del `r pct(cm_lm$overall[["AccuracyNull"]])` de la clase mayoritaria (kappa = `r f3(cm_lm$overall[["Kappa"]])`). Su principal limitación es que contrae las predicciones hacia el rating medio: clasifica como Medio al `r prop(pred_clase, "Medio")` de los juegos, y por eso detecta mal los juegos de rating bajo y alto. Esto coincide con el R² bajo del ajuste en entrenamiento (`r f3(summary(modelo_lm$finalModel)$r.squared)`).
 
-*Pendiente: añadir RMSE, MAE y R² de prueba, y comparar con la línea base (0.3406).*
+**Regresión.** `r reg_txt(pred_lm)`
 
 #### kNN para regresión
 
@@ -1454,85 +1546,65 @@ round(cm_knn$byClass, 4)
 cm_knn
 ```
 
-#### Metricas de KNN
+#### Métricas de kNN
 
-**Rango de las predicciones.** Las predicciones del kNN (con *k* = 41) están muy contraídas respecto al `rating` observado en `test`:
+```{r}
+#| label: errores-knn
+e_knn <- errores(cm_knn)
+```
 
-|           | Mínimo | 1.er cuartil | Mediana | Media | 3.er cuartil | Máximo |
-|-----------|--------|--------------|---------|-------|--------------|--------|
-| Observado | 3.29   | 3.72         | 3.93    | 3.915 | 4.17         | 4.83   |
-| kNN       | 3.62   | 3.82         | 3.92    | 3.910 | 3.99         | 4.19   |
+**Rango de las predicciones.** Las predicciones del kNN (con *k* = `r modelo_knn$bestTune$k`) están muy contraídas respecto al `rating` observado en `test` (ver la tabla de resúmenes de arriba). La media de las predicciones (`r f3(mean(pred_knn))`) coincide casi con la observada (`r f3(mean(test$rating))`), así que el modelo no tiene un sesgo global. Pero su dispersión es mucho menor: el rango intercuartílico es de `r f2(iqr(pred_knn))` frente a `r f2(iqr(test$rating))` del `rating` real, y el rango total es de `r f2(rango(pred_knn))` frente a `r f2(rango(test$rating))`. Es decir, el modelo recoge solo una pequeña parte de la variabilidad del `rating`, como era de esperar al promediar `r modelo_knn$bestTune$k` vecinos.
 
-La media y la mediana de las predicciones coinciden casi con las observadas, así que el modelo no tiene un sesgo global. Pero su dispersión es mucho menor: el rango intercuartílico es de 0.17 frente a 0.45 del `rating` real, y el rango total es de 0.57 frente a 1.54. Es decir, el modelo recoge solo una pequeña parte de la variabilidad del `rating`, como era de esperar al promediar 41 vecinos.
+**Distribución de las predicciones.** Con los mismos cortes que en la regresión múltiple, el kNN predice la clase Medio en `r mil(cuenta(pred_clase_knn, "Medio"))` juegos (`r prop(pred_clase_knn, "Medio")`), Bajo en `r cuenta(pred_clase_knn, "Bajo")` (`r prop(pred_clase_knn, "Bajo")`) y Alto en solo `r cuenta(pred_clase_knn, "Alto")` (`r prop(pred_clase_knn, "Alto")`). Como el tercer cuartil de las predicciones (`r f2(quantile(pred_knn, 0.75))`) queda por debajo del corte de Alto (`r f2(cortes[2])`), casi ningún juego puede salir clasificado como Alto.
 
-**Distribución de las predicciones.** Con los mismos cortes en terciles que en la regresión múltiple (3.80 y 4.08), el kNN predice la clase Medio en 1,356 juegos (75.6%), Bajo en 350 (19.5%) y Alto en solo 87 (4.9%). Como el tercer cuartil de las predicciones (3.99) queda por debajo del corte de Alto (4.08), casi ningún juego puede salir clasificado como Alto.
-
-**Matriz de confusión**
-
-| Predicción  Observado | Bajo | Medio | Alto |
-|-----------------------|------|-------|------|
-| **Bajo**              | 178  | 92    | 80   |
-| **Medio**             | 423  | 440   | 493  |
-| **Alto**              | 7    | 27    | 53   |
-
-Hay 671 aciertos en la diagonal (178 + 440 + 53) de 1,793 juegos. Como en la regresión múltiple, los errores se concentran en la fila de Medio: 423 juegos de rating bajo y 493 de rating alto fueron clasificados como Medio. De los 1,122 errores, 1,035 (92%) son entre clases adyacentes y solo 87 (8%) son entre extremos.
+**Matriz de confusión.** Hay `r e_knn$aciertos` aciertos en la diagonal, de `r mil(sum(cm_knn$table))` juegos. Como en la regresión múltiple, los errores se concentran en la fila de Medio: `r cm_knn$table["Medio", "Bajo"]` juegos de rating bajo y `r cm_knn$table["Medio", "Alto"]` de rating alto fueron clasificados como Medio. De los `r mil(e_knn$errores)` errores, `r mil(e_knn$adyacentes)` (`r pct(e_knn$adyacentes / e_knn$errores)`) son entre clases adyacentes y solo `r e_knn$extremos` (`r pct(e_knn$extremos / e_knn$errores)`) son entre extremos.
 
 **Métricas globales**
 
-| Métrica | Valor | Lectura |
-|------------------------|------------------------|------------------------|
-| Exactitud (*accuracy*) | 0.374 (IC 95%: 0.352 a 0.397) | Acierta 3 de cada 8 juegos |
-| Tasa de no información (NIR) | 0.349 | Exactitud de predecir siempre la clase más frecuente (Alto) |
-| p-valor (exactitud \> NIR) | 0.014 | Mejora estadísticamente significativa, pero justa |
-| Kappa | 0.081 | Acuerdo "leve" por encima del azar |
-| Prueba de McNemar | p \< 2e-16 | Errores asimétricos (sesgo hacia la clase Medio) |
+```{r}
+#| label: tabla-globales-knn
+#| echo: false
+knitr::kable(globales(cm_knn))
+```
 
-La exactitud supera a la NIR en unos 2.5 puntos porcentuales. Es significativa, pero el límite inferior del intervalo de confianza (0.352) apenas queda por encima de la NIR (0.349), así que la evidencia es más ajustada que en la regresión múltiple. El kappa de 0.081 indica un acuerdo apenas superior al azar.
+La exactitud supera a la NIR por apenas `r f2(100 * (cm_knn$overall[["Accuracy"]] - cm_knn$overall[["AccuracyNull"]]))` puntos porcentuales. La prueba unilateral da un p-valor de `r format.pval(cm_knn$overall[["AccuracyPValue"]], digits = 2)`, pero, como en la regresión múltiple, el intervalo de confianza incluye la NIR, así que la evidencia es débil. El kappa de `r f3(cm_knn$overall[["Kappa"]])` indica un acuerdo apenas superior al azar.
 
 **Métricas por clase**
 
-| Métrica                               | Bajo  | Medio | Alto  |
-|---------------------------------------|-------|-------|-------|
-| Sensibilidad (recall)                 | 0.293 | 0.787 | 0.085 |
-| Especificidad                         | 0.855 | 0.258 | 0.971 |
-| Valor predictivo positivo (precisión) | 0.509 | 0.325 | 0.609 |
-| Valor predictivo negativo             | 0.702 | 0.728 | 0.664 |
-| F1                                    | 0.372 | 0.460 | 0.149 |
-| Prevalencia                           | 0.339 | 0.312 | 0.349 |
-| Tasa de detección                     | 0.099 | 0.245 | 0.030 |
-| Prevalencia de predicción             | 0.195 | 0.756 | 0.049 |
-| Exactitud balanceada                  | 0.574 | 0.522 | 0.528 |
+```{r}
+#| label: tabla-clases-knn
+#| echo: false
+knitr::kable(por_clase(cm_knn))
+```
 
-- **Bajo:** es la clase que mejor detecta (sensibilidad de 0.29), y acierta en el 51% de los juegos que clasifica como Bajo, frente a una prevalencia de 34%. Tiene la mayor exactitud balanceada de las tres (0.574).
-- **Alto:** casi no la detecta (sensibilidad de 0.085, es decir, 53 de 626 juegos). Cuando la predice, acierta en el 61% de los casos, pero son solo 87 predicciones. La especificidad de 0.97 se debe a que casi nunca predice esta clase, no a un mérito del modelo.
-- **Medio:** su sensibilidad de 0.79 es engañosa, porque el modelo predice Medio en el 76% de los juegos. La precisión (0.325) es prácticamente la prevalencia de la clase (0.312), es decir, no hay capacidad real de distinguirla.
-- **Resumen:** el F1 promedio de las tres clases es 0.327 y la exactitud balanceada promedio es 0.541, apenas por encima de 0.5 (azar).
+- **Bajo:** es la clase extrema que mejor detecta (sensibilidad de `r f2(cl(cm_knn, "Bajo", "Sensitivity"))`), y acierta en el `r pct(cl(cm_knn, "Bajo", "Pos Pred Value"))` de los juegos que clasifica como Bajo, frente a una prevalencia de `r pct(cl(cm_knn, "Bajo", "Prevalence"))`. Tiene la mayor exactitud balanceada de las tres (`r f3(cl(cm_knn, "Bajo", "Balanced Accuracy"))`).
+- **Alto:** casi no la detecta (sensibilidad de `r f3(cl(cm_knn, "Alto", "Sensitivity"))`, es decir, `r cm_knn$table["Alto", "Alto"]` de `r cuenta(obs_clase, "Alto")` juegos). Cuando la predice, acierta en el `r pct(cl(cm_knn, "Alto", "Pos Pred Value"))` de los casos, pero son solo `r cuenta(pred_clase_knn, "Alto")` predicciones. La especificidad alta se debe a que casi nunca predice esta clase, no a un mérito del modelo.
+- **Medio:** su sensibilidad de `r f2(cl(cm_knn, "Medio", "Sensitivity"))` es engañosa, porque el modelo predice Medio en el `r prop(pred_clase_knn, "Medio")` de los juegos. La precisión (`r f3(cl(cm_knn, "Medio", "Pos Pred Value"))`) es prácticamente la prevalencia de la clase (`r f3(cl(cm_knn, "Medio", "Prevalence"))`), es decir, no hay capacidad real de distinguirla.
+- **Resumen:** el F1 promedio de las tres clases es `r f3(mean(cm_knn$byClass[, "F1"]))` y la exactitud balanceada promedio es `r f3(mean(cm_knn$byClass[, "Balanced Accuracy"]))`, apenas por encima de 0.5 (azar).
 
 **Comparación preliminar con la regresión múltiple**
 
-| Métrica                             | Regresión múltiple | kNN              |
-|------------------------|------------------------|------------------------|
-| Aciertos (de 1,793)                 | 674                | 671              |
-| Exactitud                           | 0.3759             | 0.3742           |
-| Kappa                               | 0.0837             | 0.0812           |
-| Predicciones en Bajo / Medio / Alto | 271 / 1,378 / 144  | 350 / 1,356 / 87 |
-| Sensibilidad Bajo / Alto            | 0.235 / 0.131      | 0.293 / 0.085    |
+```{r}
+#| label: comparacion-lm-knn
+#| echo: false
+knitr::kable(comparar_cm(list(`Regresión múltiple` = cm_lm, kNN = cm_knn)))
+```
 
-Los dos modelos son prácticamente equivalentes en conjunto: la diferencia es de 3 juegos y está muy dentro del ruido. La diferencia está en cómo se reparte el acierto: el kNN detecta mejor los juegos de rating bajo (350 predicciones en Bajo frente a 271) y peor los de rating alto (87 frente a 144). Con 1,793 juegos de prueba, no hay evidencia de que un modelo sea mejor que el otro en esta versión discretizada.
+Los dos modelos son prácticamente equivalentes en conjunto: la diferencia es de `r abs(e_knn$aciertos - e_lm$aciertos)` acierto(s), muy dentro del ruido. La diferencia está en cómo se reparte el acierto: el kNN detecta mejor los juegos de rating bajo (`r cuenta(pred_clase_knn, "Bajo")` predicciones en Bajo frente a `r cuenta(pred_clase, "Bajo")`) y peor los de rating alto (`r cuenta(pred_clase_knn, "Alto")` frente a `r cuenta(pred_clase, "Alto")`). No hay evidencia de que un modelo sea mejor que el otro en esta versión discretizada.
 
 **Limitaciones de esta evaluación**
 
 - La discretización en terciles descarta información: un error de 0.01 en el borde de un corte cuenta igual que uno de 1.0. Por eso estas métricas son un complemento y no sustituyen a RMSE, MAE y R².
-- Los resultados dependen de los cortes (3.80 y 4.08), calculados con el entrenamiento.
+- Los resultados dependen de los cortes (`r f2(cortes[1])` y `r f2(cortes[2])`), calculados con el entrenamiento.
 - El kNN no entrega coeficientes ni reglas, así que estas métricas no explican por qué se equivoca.
 
-**Conclusión provisional.** En el conjunto de prueba, el kNN clasifica correctamente el 37.4% de los juegos, una mejora pequeña pero significativa frente al 34.9% de la clase mayoritaria (kappa = 0.081). Sus predicciones están muy contraídas hacia el rating medio (rango intercuartílico de 0.17 frente a 0.45 del real): clasifica como Medio al 76% de los juegos y casi nunca predice Alto. Su desempeño es prácticamente igual al de la regresión múltiple, lo que sugiere que con estas variables, y sin ingeniería de características, ningún modelo local o lineal captura mucho más que una señal débil.
+**Conclusión provisional.** En el conjunto de prueba, el kNN clasifica correctamente el `r pct(cm_knn$overall[["Accuracy"]])` de los juegos, frente al `r pct(cm_knn$overall[["AccuracyNull"]])` de la clase mayoritaria (kappa = `r f3(cm_knn$overall[["Kappa"]])`). Sus predicciones están muy contraídas hacia el rating medio (rango intercuartílico de `r f2(iqr(pred_knn))` frente a `r f2(iqr(test$rating))` del real): clasifica como Medio al `r prop(pred_clase_knn, "Medio")` de los juegos y casi nunca predice Alto. Su desempeño es prácticamente igual al de la regresión múltiple, lo que sugiere que con estas variables, y sin ingeniería de características, ningún modelo local o lineal captura mucho más que una señal débil.
 
-*Pendiente: añadir RMSE, MAE y R² de prueba, y comparar con la línea base (0.3406).*
+**Regresión.** `r reg_txt(pred_knn)`
 
 #### Árbol de regresión
 
-El árbol predice el `rating` de cada juego de `test` como el promedio de la hoja a la que llega. Como el árbol tiene 12 hojas, solo puede producir 12 valores distintos de predicción.
+El árbol predice el `rating` de cada juego de `test` como el promedio de la hoja a la que llega. Como el árbol tiene `r sum(modelo_tree$frame$var == "<leaf>")` hojas, solo puede producir ese número de valores distintos de predicción.
 
 ```{r}
 #| label: evaluacion-arbol
@@ -1541,7 +1613,7 @@ pred_tree <- predict(modelo_tree, newdata = test)
 # Verificación
 length(pred_tree)
 sum(is.na(pred_tree))
-length(unique(pred_tree))   # valores distintos (máximo 12, uno por hoja)
+length(unique(pred_tree))   # valores distintos (como máximo, uno por hoja)
 ```
 
 ```{r}
@@ -1580,83 +1652,68 @@ round(cm_tree$byClass, 4)
 cm_tree
 ```
 
-#### Metricas árbol de regresión
+#### Métricas del árbol de regresión
 
-**Predicciones.** El árbol solo puede producir 12 valores distintos (uno por hoja), y en `test` se alcanzaron las 12. Cuatro valores concentran el 78% de los juegos: 3.782 (591 juegos, 33%), 3.882 (307), 4.073 (303) y 3.979 (199). El reparto de los juegos de prueba entre las hojas se parece al del entrenamiento (por ejemplo, la hoja más grande contiene el 33% en ambos conjuntos), lo que indica que el árbol no depende de un grupo particular de juegos.
+```{r}
+#| label: errores-arbol
+e_tree   <- errores(cm_tree)
+n_hojas  <- sum(modelo_tree$frame$var == "<leaf>")
+hojas_te <- sort(table(round(pred_tree, 3)), decreasing = TRUE)
+# Hojas cuyo promedio queda a menos de 0.01 de un corte
+v_hoja <- as.numeric(names(hojas_te))
+hojas_borde <- hojas_te[pmin(abs(v_hoja - cortes[1]), abs(v_hoja - cortes[2])) < 0.01]
+```
 
-|           | Mínimo | 1.er cuartil | Mediana | Media | 3.er cuartil | Máximo |
-|-----------|--------|--------------|---------|-------|--------------|--------|
-| Observado | 3.29   | 3.72         | 3.93    | 3.915 | 4.17         | 4.83   |
-| Árbol     | 3.78   | 3.78         | 3.88    | 3.912 | 4.00         | 4.19   |
+**Predicciones.** El árbol solo puede producir `r n_hojas` valores distintos (uno por hoja), y en `test` se alcanzaron `r length(unique(pred_tree))`. El valor más frecuente, `r names(hojas_te)[1]`, lo reciben `r hojas_te[[1]]` juegos (`r pct(hojas_te[[1]] / length(pred_tree))`), y los cuatro valores más frecuentes concentran el `r pct(sum(hojas_te[1:4]) / length(pred_tree))`. El reparto se parece al del entrenamiento, donde la hoja más grande contiene el `r pct(max(table(modelo_tree$where)) / nrow(train))` de los juegos, lo que indica que el árbol no depende de un grupo particular de juegos.
 
-La media de las predicciones (3.912) coincide con la observada (3.915), así que no hay sesgo global. Pero la dispersión es mucho menor: el rango intercuartílico es de 0.22 frente a 0.45 del `rating` real, y el rango total es de 0.41 frente a 1.54. Además, más de la cuarta parte de los juegos recibe exactamente la misma predicción (3.782), lo que explica que el mínimo y el primer cuartil coincidan.
+La media de las predicciones (`r f3(mean(pred_tree))`) es parecida a la observada (`r f3(mean(test$rating))`), así que no hay un sesgo global importante. Pero la dispersión es mucho menor: el rango intercuartílico es de `r f2(iqr(pred_tree))` frente a `r f2(iqr(test$rating))` del `rating` real, y el rango total es de `r f2(rango(pred_tree))` frente a `r f2(rango(test$rating))`.
 
-**Distribución por clases.** Con los mismos cortes en terciles que en los otros modelos (3.80 y 4.08), el árbol predice Bajo en 591 juegos (33.0%), Medio en 1,178 (65.7%) y Alto en solo 24 (1.3%). Es un reparto distinto al de la regresión múltiple y al del kNN, que mandaban casi todo a Medio y predecían menos de la mitad de juegos como Bajo. La razón es que la hoja más grande del árbol tiene un promedio de 3.782, justo por debajo del corte de Bajo, de modo que sus 591 juegos de prueba quedan en esa clase.
+**Distribución por clases.** Con los mismos cortes que en los otros modelos, el árbol predice Bajo en `r cuenta(pred_clase_tree, "Bajo")` juegos (`r prop(pred_clase_tree, "Bajo")`), Medio en `r mil(cuenta(pred_clase_tree, "Medio"))` (`r prop(pred_clase_tree, "Medio")`) y Alto en solo `r cuenta(pred_clase_tree, "Alto")` (`r prop(pred_clase_tree, "Alto")`). Es un reparto distinto al de la regresión múltiple y al del kNN, que mandaban casi todo a Medio. La razón es que la hoja más frecuente tiene un promedio de `r names(hojas_te)[1]`, justo por debajo del corte de Bajo (`r f2(cortes[1])`), de modo que sus `r hojas_te[[1]]` juegos de prueba quedan en esa clase.
 
-**Matriz de confusión**
-
-| Predicción  Observado | Bajo | Medio | Alto |
-|-----------------------|------|-------|------|
-| **Bajo**              | 302  | 164   | 125  |
-| **Medio**             | 303  | 390   | 485  |
-| **Alto**              | 3    | 5     | 16   |
-
-Hay 708 aciertos en la diagonal (302 + 390 + 16) de 1,793 juegos. Los errores se concentran en la fila de Medio: 303 juegos de rating bajo y 485 de rating alto fueron clasificados como Medio. De los 1,085 errores, 957 (88%) son entre clases adyacentes y 128 (12%) son entre extremos, una proporción algo mayor que en los otros dos modelos (7% y 8%), porque este árbol sí manda a Bajo a más juegos de Alto (125).
+**Matriz de confusión.** Hay `r e_tree$aciertos` aciertos en la diagonal, de `r mil(sum(cm_tree$table))` juegos. Los errores se concentran en la fila de Medio: `r cm_tree$table["Medio", "Bajo"]` juegos de rating bajo y `r cm_tree$table["Medio", "Alto"]` de rating alto fueron clasificados como Medio. De los `r mil(e_tree$errores)` errores, `r mil(e_tree$adyacentes)` (`r pct(e_tree$adyacentes / e_tree$errores)`) son entre clases adyacentes y `r e_tree$extremos` (`r pct(e_tree$extremos / e_tree$errores)`) son entre extremos, una proporción mayor que en la regresión múltiple (`r pct(e_lm$extremos / e_lm$errores)`) y el kNN (`r pct(e_knn$extremos / e_knn$errores)`), porque este árbol manda a Bajo a más juegos de rating alto (`r cm_tree$table["Bajo", "Alto"]`).
 
 **Métricas globales**
 
-| Métrica | Valor | Lectura |
-|------------------------|------------------------|------------------------|
-| Exactitud (*accuracy*) | 0.395 (IC 95%: 0.372 a 0.418) | Acierta 2 de cada 5 juegos |
-| Tasa de no información (NIR) | 0.349 | Exactitud de predecir siempre la clase más frecuente (Alto) |
-| p-valor (exactitud \> NIR) | 3.1e-05 | Mejora estadísticamente significativa |
-| Kappa | 0.108 | Acuerdo "leve" por encima del azar |
-| Prueba de McNemar | p \< 2.2e-16 | Errores asimétricos (sesgo hacia la clase Medio) |
+```{r}
+#| label: tabla-globales-arbol
+#| echo: false
+knitr::kable(globales(cm_tree))
+```
 
-La exactitud supera a la NIR en unos 4.6 puntos porcentuales y el intervalo de confianza queda claramente por encima de ella (límite inferior de 0.372, frente a 0.349), una evidencia más firme que la de la regresión múltiple y el kNN. Aun así, el kappa de 0.108 indica que el acuerdo con las clases reales sigue siendo bajo.
+La exactitud supera a la NIR en `r f2(100 * (cm_tree$overall[["Accuracy"]] - cm_tree$overall[["AccuracyNull"]]))` puntos porcentuales y, a diferencia de la regresión múltiple y el kNN, el intervalo de confianza queda por encima de ella (límite inferior de `r f3(cm_tree$overall[["AccuracyLower"]])`, frente a `r f3(cm_tree$overall[["AccuracyNull"]])`). Aun así, el kappa de `r f3(cm_tree$overall[["Kappa"]])` indica que el acuerdo con las clases reales sigue siendo bajo.
 
 **Métricas por clase**
 
-| Métrica                               | Bajo  | Medio | Alto  |
-|---------------------------------------|-------|-------|-------|
-| Sensibilidad (recall)                 | 0.497 | 0.698 | 0.026 |
-| Especificidad                         | 0.756 | 0.361 | 0.993 |
-| Valor predictivo positivo (precisión) | 0.511 | 0.331 | 0.667 |
-| Valor predictivo negativo             | 0.745 | 0.725 | 0.655 |
-| F1                                    | 0.504 | 0.449 | 0.049 |
-| Prevalencia                           | 0.339 | 0.312 | 0.349 |
-| Tasa de detección                     | 0.168 | 0.218 | 0.009 |
-| Prevalencia de predicción             | 0.330 | 0.657 | 0.013 |
-| Exactitud balanceada                  | 0.626 | 0.530 | 0.509 |
+```{r}
+#| label: tabla-clases-arbol
+#| echo: false
+knitr::kable(por_clase(cm_tree))
+```
 
-- **Bajo:** es el mejor resultado del árbol y de los tres modelos para esta clase. Detecta la mitad de los juegos de rating bajo (302 de 608) y acierta en el 51% de los que clasifica como Bajo, frente a una prevalencia de 34%. Su exactitud balanceada (0.626) es la más alta de todas las clases y modelos.
-- **Alto:** casi no la detecta (16 de 626 juegos, sensibilidad de 0.026). La precisión de 0.667 se calcula sobre solo 24 predicciones, por lo que es poco fiable. La especificidad de 0.993 se debe a que casi nunca predice esta clase, y no es un mérito del modelo.
-- **Medio:** su sensibilidad de 0.70 es engañosa, porque el árbol predice Medio en el 66% de los juegos. La precisión (0.331) es prácticamente la prevalencia de la clase (0.312), es decir, no hay capacidad real de distinguirla.
-- **Resumen:** el F1 promedio de las tres clases es 0.334 y la exactitud balanceada promedio es 0.555.
+- **Bajo:** es el mejor resultado del árbol y de los tres modelos para esta clase. Detecta la mitad de los juegos de rating bajo (`r cm_tree$table["Bajo", "Bajo"]` de `r cuenta(obs_clase, "Bajo")`) y acierta en el `r pct(cl(cm_tree, "Bajo", "Pos Pred Value"))` de los que clasifica como Bajo, frente a una prevalencia de `r pct(cl(cm_tree, "Bajo", "Prevalence"))`. Su exactitud balanceada (`r f3(cl(cm_tree, "Bajo", "Balanced Accuracy"))`) es la más alta de todas las clases y modelos hasta ahora.
+- **Alto:** casi no la detecta (`r cm_tree$table["Alto", "Alto"]` de `r cuenta(obs_clase, "Alto")` juegos, sensibilidad de `r f3(cl(cm_tree, "Alto", "Sensitivity"))`). La precisión de `r f3(cl(cm_tree, "Alto", "Pos Pred Value"))` se calcula sobre solo `r cuenta(pred_clase_tree, "Alto")` predicciones, por lo que es poco fiable, y la especificidad alta se debe a que casi nunca predice esta clase.
+- **Medio:** su sensibilidad de `r f2(cl(cm_tree, "Medio", "Sensitivity"))` es engañosa, porque el árbol predice Medio en el `r prop(pred_clase_tree, "Medio")` de los juegos. La precisión (`r f3(cl(cm_tree, "Medio", "Pos Pred Value"))`) es prácticamente la prevalencia de la clase (`r f3(cl(cm_tree, "Medio", "Prevalence"))`), es decir, no hay capacidad real de distinguirla.
+- **Resumen:** el F1 promedio de las tres clases es `r f3(mean(cm_tree$byClass[, "F1"]))` y la exactitud balanceada promedio es `r f3(mean(cm_tree$byClass[, "Balanced Accuracy"]))`.
 
 **Comparación preliminar con la regresión múltiple y el kNN**
 
-| Métrica | Regresión múltiple | kNN | Árbol |
-|------------------|------------------|------------------|------------------|
-| Aciertos (de 1,793) | 674 | 671 | 708 |
-| Exactitud | 0.3759 | 0.3742 | 0.3949 |
-| Kappa | 0.0837 | 0.0812 | 0.1084 |
-| Predicciones en Bajo / Medio / Alto | 271 / 1,378 / 144 | 350 / 1,356 / 87 | 591 / 1,178 / 24 |
-| Sensibilidad Bajo / Medio / Alto | 0.235 / 0.803 / 0.131 | 0.293 / 0.787 / 0.085 | 0.497 / 0.698 / 0.026 |
-| F1 promedio | 0.334 | 0.327 | 0.334 |
-| Exactitud balanceada promedio | 0.543 | 0.541 | 0.555 |
+```{r}
+#| label: comparacion-lm-knn-arbol
+#| echo: false
+knitr::kable(comparar_cm(list(`Regresión múltiple` = cm_lm, kNN = cm_knn, `Árbol` = cm_tree)))
+```
 
-El árbol obtiene la mayor exactitud y el mayor kappa, con 34 aciertos más que la regresión múltiple (unos 1.9 puntos porcentuales). Sin embargo, la ventaja es pequeña: los intervalos de confianza de la exactitud se solapan (0.372 a 0.418 frente a 0.353 a 0.399) y, con los tres modelos evaluados sobre los mismos juegos, la diferencia debería contrastarse con una prueba pareada antes de afirmar que el árbol es mejor. Además, su ventaja no viene de discriminar mejor las tres clases, sino de repartirlas distinto: sacrifica casi por completo la clase Alto (sensibilidad de 0.026 frente a 0.131) para detectar mucho mejor la clase Bajo (0.497 frente a 0.235). El F1 promedio es igual al de la regresión múltiple (0.334).
+El árbol obtiene la mayor exactitud, el mayor kappa y el mayor F1 promedio, con `r e_tree$aciertos - e_lm$aciertos` aciertos más que la regresión múltiple (`r f2(100 * (cm_tree$overall[["Accuracy"]] - cm_lm$overall[["Accuracy"]]))` puntos porcentuales). Sin embargo, la ventaja es pequeña: los intervalos de confianza de la exactitud se solapan y, con los modelos evaluados sobre los mismos juegos, la diferencia debería contrastarse con una prueba pareada antes de afirmar que el árbol es mejor. Además, su ventaja no viene de discriminar mejor las tres clases, sino de repartirlas distinto: sacrifica casi por completo la clase Alto (sensibilidad de `r f3(cl(cm_tree, "Alto", "Sensitivity"))` frente a `r f3(cl(cm_lm, "Alto", "Sensitivity"))`) para detectar mucho mejor la clase Bajo (`r f3(cl(cm_tree, "Bajo", "Sensitivity"))` frente a `r f3(cl(cm_lm, "Bajo", "Sensitivity"))`).
 
 **Limitaciones de esta evaluación**
 
-- La discretización en terciles descarta información, y es especialmente delicada con un árbol, porque sus predicciones son pocas y discretas. Dos hojas tienen promedios muy cercanos a los cortes (3.782, a solo 0.02 del corte de 3.80, y 4.073, a menos de 0.01 del corte de 4.08), y esos valores concentran más de 900 juegos de prueba. Un cambio pequeño en los cortes reclasificaría a cientos de ellos y movería de forma notable la exactitud y la sensibilidad de Alto. Por eso estas métricas deben tomarse como un complemento y no sustituyen a RMSE, MAE y R².
-- Los resultados dependen de los cortes (3.80 y 4.08), calculados con el entrenamiento.
+- La discretización en terciles descarta información, y es especialmente delicada con un árbol, porque sus predicciones son pocas y discretas. Las hojas con promedio a menos de 0.01 de un corte (`r paste(names(hojas_borde), collapse = " y ")`) concentran `r sum(hojas_borde)` juegos de prueba. Un cambio pequeño en los cortes reclasificaría a cientos de ellos y movería de forma notable la exactitud y la sensibilidad. Por eso estas métricas deben tomarse como un complemento y no sustituyen a RMSE, MAE y R².
+- Los resultados dependen de los cortes (`r f2(cortes[1])` y `r f2(cortes[2])`), calculados con el entrenamiento.
 - El tamaño del árbol se fijó a mano y no se eligió por validación cruzada, así que su desempeño no es necesariamente el máximo posible para esta familia de modelos.
 
-**Conclusión provisional.** En el conjunto de prueba, el árbol de regresión clasifica correctamente el 39.5% de los juegos, el mejor resultado de los tres modelos evaluados hasta ahora, y supera con claridad a la clase mayoritaria (34.9%; kappa = 0.108). Su ventaja es modesta y se debe a que detecta bien los juegos de rating bajo (sensibilidad de 0.50), a costa de casi no detectar los de rating alto (0.03). Como los demás modelos, concentra sus predicciones en el rating medio y sus resultados son todavía débiles en términos absolutos.
+**Conclusión provisional.** En el conjunto de prueba, el árbol de regresión clasifica correctamente el `r pct(cm_tree$overall[["Accuracy"]])` de los juegos, el mejor resultado de los tres modelos evaluados hasta ahora, y supera con claridad a la clase mayoritaria (`r pct(cm_tree$overall[["AccuracyNull"]])`; kappa = `r f3(cm_tree$overall[["Kappa"]])`). Su ventaja es modesta y se debe a que detecta bien los juegos de rating bajo (sensibilidad de `r f2(cl(cm_tree, "Bajo", "Sensitivity"))`), a costa de casi no detectar los de rating alto (`r f2(cl(cm_tree, "Alto", "Sensitivity"))`). Como los demás modelos, concentra sus predicciones en el rating medio y sus resultados son todavía débiles en términos absolutos.
 
-*Pendiente: añadir RMSE, MAE y R² de prueba, y comparar con la línea base (0.3406).*
+**Regresión.** `r reg_txt(pred_tree)`
 
 #### SVM de regresión - Evaluación
 
@@ -1704,85 +1761,63 @@ cm_svm
 
 #### Métricas de SVM
 
-**Predicciones.** El SVM produce predicciones continuas, pero muy concentradas alrededor del centro del `rating`:
+```{r}
+#| label: errores-svm
+e_svm <- errores(cm_svm)
+medio_pct <- c(lm = mean(pred_clase == "Medio"), knn = mean(pred_clase_knn == "Medio"),
+               arbol = mean(pred_clase_tree == "Medio"), svm = mean(pred_clase_svm == "Medio"))
+```
 
-|           | Mínimo | 1.er cuartil | Mediana | Media | 3.er cuartil | Máximo |
-|-----------|--------|--------------|---------|-------|--------------|--------|
-| Observado | 3.29   | 3.72         | 3.93    | 3.915 | 4.17         | 4.83   |
-| SVM       | 3.69   | 3.87         | 3.93    | 3.936 | 4.00         | 4.23   |
+**Predicciones.** El SVM produce predicciones continuas, pero muy concentradas alrededor del centro del `rating`. La mediana de las predicciones (`r f2(median(pred_svm))`) es parecida a la observada (`r f2(median(test$rating))`), pero la media es mayor (`r f3(mean(pred_svm))` frente a `r f3(mean(test$rating))`): un sesgo positivo de `r f3(mean(pred_svm) - mean(test$rating))` puntos, mayor que el de los otros modelos. La dispersión es muy reducida: el rango intercuartílico es de `r f2(iqr(pred_svm))` frente a `r f2(iqr(test$rating))` del `rating` real (en el kNN es `r f2(iqr(pred_knn))` y en el árbol `r f2(iqr(pred_tree))`), y el rango total es de `r f2(rango(pred_svm))` frente a `r f2(rango(test$rating))`. Ningún juego se predice por debajo de `r f2(min(pred_svm))` ni por encima de `r f2(max(pred_svm))`.
 
-La mediana de las predicciones coincide con la observada (3.93), pero la media es algo mayor (3.936 frente a 3.915), un sesgo positivo de unas 0.02 décimas de punto, mayor que el de los otros modelos. La dispersión es muy reducida: el rango intercuartílico es de 0.13 frente a 0.45 del `rating` real (en el kNN es 0.17 y en el árbol 0.22), y el rango total es de 0.54 frente a 1.54. Es decir, el SVM es el modelo que más contrae sus predicciones hacia el centro, y ningún juego se predice por debajo de 3.69 ni por encima de 4.23.
+**Distribución por clases.** Con los mismos cortes que en los otros modelos, el SVM predice la clase Medio en `r mil(cuenta(pred_clase_svm, "Medio"))` juegos (`r prop(pred_clase_svm, "Medio")`), Bajo en `r cuenta(pred_clase_svm, "Bajo")` (`r prop(pred_clase_svm, "Bajo")`) y Alto en `r cuenta(pred_clase_svm, "Alto")` (`r prop(pred_clase_svm, "Alto")`). Como el primer cuartil de las predicciones (`r f2(quantile(pred_svm, 0.25))`) queda por encima del corte de Bajo (`r f2(cortes[1])`), muy pocos juegos pueden salir clasificados como Bajo.
 
-**Distribución por clases.** Con los mismos cortes en terciles que en los otros modelos (3.80 y 4.08), el SVM predice la clase Medio en 1,585 juegos (88.4%), Bajo en 86 (4.8%) y Alto en 122 (6.8%). Como el primer cuartil de las predicciones (3.87) queda por encima del corte de Bajo (3.80), muy pocos juegos pueden salir clasificados como Bajo.
-
-**Matriz de confusión**
-
-| Predicción  Observado | Bajo | Medio | Alto |
-|-----------------------|------|-------|------|
-| **Bajo**              | 47   | 20    | 19   |
-| **Medio**             | 544  | 506   | 535  |
-| **Alto**              | 17   | 33    | 72   |
-
-Hay 625 aciertos en la diagonal (47 + 506 + 72) de 1,793 juegos. Casi todos los errores están en la fila de Medio: 544 juegos de rating bajo y 535 de rating alto fueron clasificados como Medio. De los 1,168 errores, 1,132 (97%) son entre clases adyacentes y solo 36 (3%) son entre extremos.
+**Matriz de confusión.** Hay `r e_svm$aciertos` aciertos en la diagonal, de `r mil(sum(cm_svm$table))` juegos. Casi todos los errores están en la fila de Medio: `r cm_svm$table["Medio", "Bajo"]` juegos de rating bajo y `r cm_svm$table["Medio", "Alto"]` de rating alto fueron clasificados como Medio. De los `r mil(e_svm$errores)` errores, `r mil(e_svm$adyacentes)` (`r pct(e_svm$adyacentes / e_svm$errores)`) son entre clases adyacentes y solo `r e_svm$extremos` (`r pct(e_svm$extremos / e_svm$errores)`) son entre extremos.
 
 **Métricas globales**
 
-| Métrica | Valor | Lectura |
-|------------------------|------------------------|------------------------|
-| Exactitud (*accuracy*) | 0.349 (IC 95%: 0.327 a 0.371) | Acierta 1 de cada 3 juegos |
-| Tasa de no información (NIR) | 0.349 | Exactitud de predecir siempre la clase más frecuente (Alto) |
-| p-valor (exactitud \> NIR) | 0.529 | No hay mejora estadísticamente significativa |
-| Kappa | 0.048 | Acuerdo muy débil por encima del azar |
-| Prueba de McNemar | p \< 2e-16 | Errores asimétricos (sesgo hacia la clase Medio) |
+```{r}
+#| label: tabla-globales-svm
+#| echo: false
+knitr::kable(globales(cm_svm))
+```
 
-La exactitud (0.3486) es prácticamente igual a la NIR (0.3491), y el intervalo de confianza la contiene, así que, en esta versión discretizada, el SVM no mejora a predecir siempre la clase más frecuente. El kappa de 0.048 confirma un acuerdo apenas distinguible del azar.
+La exactitud (`r f4(cm_svm$overall[["Accuracy"]])`) es prácticamente igual a la NIR (`r f4(cm_svm$overall[["AccuracyNull"]])`), el p-valor es `r format.pval(cm_svm$overall[["AccuracyPValue"]], digits = 2)` y el intervalo de confianza contiene a la NIR, así que, en esta versión discretizada, el SVM no mejora a predecir siempre la clase más frecuente. El kappa de `r f3(cm_svm$overall[["Kappa"]])` confirma un acuerdo apenas distinguible del azar.
 
 **Métricas por clase**
 
-| Métrica                               | Bajo  | Medio | Alto  |
-|---------------------------------------|-------|-------|-------|
-| Sensibilidad (recall)                 | 0.077 | 0.905 | 0.115 |
-| Especificidad                         | 0.967 | 0.126 | 0.957 |
-| Valor predictivo positivo (precisión) | 0.547 | 0.319 | 0.590 |
-| Valor predictivo negativo             | 0.671 | 0.745 | 0.668 |
-| F1                                    | 0.135 | 0.472 | 0.193 |
-| Prevalencia                           | 0.339 | 0.312 | 0.349 |
-| Tasa de detección                     | 0.026 | 0.282 | 0.040 |
-| Prevalencia de predicción             | 0.048 | 0.884 | 0.068 |
-| Exactitud balanceada                  | 0.522 | 0.515 | 0.536 |
+```{r}
+#| label: tabla-clases-svm
+#| echo: false
+knitr::kable(por_clase(cm_svm))
+```
 
-- **Bajo y Alto:** casi no los detecta (sensibilidad de 0.077 y 0.115: 47 de 608 y 72 de 626 juegos). Las precisiones de 0.55 y 0.59 se calculan sobre solo 86 y 122 predicciones, por lo que son poco fiables, y las especificidades altas (0.97 y 0.96) se deben a que casi nunca predice esas clases, no a un mérito del modelo.
-- **Medio:** su sensibilidad de 0.905 es engañosa, porque el modelo predice Medio en el 88% de los juegos. La precisión (0.319) es prácticamente la prevalencia de la clase (0.312) y la especificidad es de 0.126: no hay capacidad real de distinguirla.
-- **Resumen:** el F1 promedio de las tres clases es 0.267 y la exactitud balanceada promedio es 0.525, apenas por encima de 0.5 (azar). La mejor clase en exactitud balanceada es Alto (0.536), pero la diferencia entre clases es mínima.
+- **Bajo y Alto:** casi no los detecta (sensibilidad de `r f3(cl(cm_svm, "Bajo", "Sensitivity"))` y `r f3(cl(cm_svm, "Alto", "Sensitivity"))`: `r cm_svm$table["Bajo", "Bajo"]` de `r cuenta(obs_clase, "Bajo")` y `r cm_svm$table["Alto", "Alto"]` de `r cuenta(obs_clase, "Alto")` juegos). Las precisiones de `r f2(cl(cm_svm, "Bajo", "Pos Pred Value"))` y `r f2(cl(cm_svm, "Alto", "Pos Pred Value"))` se calculan sobre solo `r cuenta(pred_clase_svm, "Bajo")` y `r cuenta(pred_clase_svm, "Alto")` predicciones, por lo que son poco fiables, y las especificidades altas se deben a que casi nunca predice esas clases, no a un mérito del modelo.
+- **Medio:** su sensibilidad de `r f3(cl(cm_svm, "Medio", "Sensitivity"))` es engañosa, porque el modelo predice Medio en el `r prop(pred_clase_svm, "Medio")` de los juegos. La precisión (`r f3(cl(cm_svm, "Medio", "Pos Pred Value"))`) es prácticamente la prevalencia de la clase (`r f3(cl(cm_svm, "Medio", "Prevalence"))`) y la especificidad es de `r f3(cl(cm_svm, "Medio", "Specificity"))`: no hay capacidad real de distinguirla.
+- **Resumen:** el F1 promedio de las tres clases es `r f3(mean(cm_svm$byClass[, "F1"]))` y la exactitud balanceada promedio es `r f3(mean(cm_svm$byClass[, "Balanced Accuracy"]))`, apenas por encima de 0.5 (azar).
 
 **Comparación de los cuatro modelos**
 
-| Métrica | Regresión múltiple | kNN | Árbol | SVM |
-|---------------|---------------|---------------|---------------|---------------|
-| Aciertos (de 1,793) | 674 | 671 | 708 | 625 |
-| Exactitud | 0.376 | 0.374 | 0.395 | 0.349 |
-| IC 95% de la exactitud | 0.353 a 0.399 | 0.352 a 0.397 | 0.372 a 0.418 | 0.327 a 0.371 |
-| p-valor (exactitud \> NIR) | 0.0096 | 0.014 | 3.1e-05 | 0.529 |
-| Kappa | 0.084 | 0.081 | 0.108 | 0.048 |
-| Predicciones en Bajo / Medio / Alto | 271 / 1,378 / 144 | 350 / 1,356 / 87 | 591 / 1,178 / 24 | 86 / 1,585 / 122 |
-| Sensibilidad Bajo / Medio / Alto | 0.235 / 0.803 / 0.131 | 0.293 / 0.787 / 0.085 | 0.497 / 0.698 / 0.026 | 0.077 / 0.905 / 0.115 |
-| F1 promedio | 0.334 | 0.327 | 0.334 | 0.267 |
-| Exactitud balanceada promedio | 0.543 | 0.541 | 0.555 | 0.525 |
+```{r}
+#| label: comparacion-cuatro
+#| echo: false
+knitr::kable(comparar_cm(list(`Regresión múltiple` = cm_lm, kNN = cm_knn, `Árbol` = cm_tree, SVM = cm_svm)))
+```
 
-- **Ordenamiento:** en exactitud y kappa, el orden es árbol, regresión múltiple, kNN y SVM. La regresión múltiple y el kNN son prácticamente equivalentes (3 juegos de diferencia).
-- **Árbol frente a SVM:** la diferencia es de 83 aciertos (4.6 puntos porcentuales) y los intervalos de confianza de la exactitud no se solapan (0.372 a 0.418 frente a 0.327 a 0.371). Es la única comparación entre pares con una diferencia claramente más grande que su incertidumbre. Entre el árbol y la regresión múltiple (34 aciertos) los intervalos sí se solapan, y habría que contrastarlo con una prueba pareada antes de afirmar que uno supera al otro.
-- **Único modelo que no supera a la clase mayoritaria:** el SVM. Los otros tres tienen p-valores \< 0.05 frente a la NIR, aunque con mejoras de solo 2.5 a 4.6 puntos porcentuales.
-- **Patrón común:** los cuatro modelos mandan la mayoría de los juegos a la clase Medio (entre el 66% y el 88%), tienen sensibilidades bajas en las clases extremas y kappas por debajo de 0.11. La diferencia entre ellos está sobre todo en cómo reparten los errores: el árbol detecta mucho mejor los juegos de rating bajo (sensibilidad de 0.50), el SVM casi ninguno (0.08).
+- **Ordenamiento:** el árbol tiene la mayor exactitud y el mayor kappa, y el SVM los menores. La regresión múltiple y el kNN quedan en medio y son prácticamente equivalentes (`r abs(e_knn$aciertos - e_lm$aciertos)` acierto(s) de diferencia).
+- **Árbol frente a SVM:** es la mayor diferencia entre pares, `r e_tree$aciertos - e_svm$aciertos` aciertos (`r f2(100 * (cm_tree$overall[["Accuracy"]] - cm_svm$overall[["Accuracy"]]))` puntos porcentuales), y sus intervalos de confianza de la exactitud apenas se tocan. Entre el árbol y la regresión múltiple (`r e_tree$aciertos - e_lm$aciertos` aciertos) los intervalos se solapan claramente, y habría que contrastarlo con una prueba pareada antes de afirmar que uno supera al otro.
+- **Único modelo que no supera a la clase mayoritaria:** el SVM. Los otros tres tienen p-valores menores que 0.05 frente a la NIR, aunque solo el intervalo de confianza del árbol queda por encima de ella.
+- **Patrón común:** los cuatro modelos mandan la mayoría de los juegos a la clase Medio (entre el `r pct(min(medio_pct))` y el `r pct(max(medio_pct))`), tienen sensibilidades bajas en al menos una de las clases extremas y kappas por debajo de 0.10. La diferencia entre ellos está sobre todo en cómo reparten los errores: el árbol detecta mucho mejor los juegos de rating bajo (sensibilidad de `r f2(cl(cm_tree, "Bajo", "Sensitivity"))`), y el SVM casi ninguno (`r f2(cl(cm_svm, "Bajo", "Sensitivity"))`).
 
 **Limitaciones de esta evaluación**
 
-- La discretización en terciles penaliza especialmente a los modelos cuyas predicciones están muy contraídas. El SVM, con un rango intercuartílico de 0.13, casi nunca cruza los cortes de 3.80 y 4.08, de modo que su clasificación en tres clases es pobre aunque su error de regresión pueda ser parecido al de los demás. Por eso, la comparación definitiva entre modelos debe apoyarse en RMSE, MAE y R².
-- Los resultados dependen de los cortes (3.80 y 4.08), calculados con el entrenamiento.
-- Los hiperparámetros del SVM (`cost` = 1, `gamma` = 0.01) estaban en el borde de la rejilla explorada y se eligieron con 3 pliegues y `epsilon` fijo, por lo que el modelo evaluado no es necesariamente el mejor posible de su familia. Esto limita la conclusión sobre el SVM: es un resultado para esta configuración y no para el SVM en general.
+- La discretización en terciles penaliza especialmente a los modelos cuyas predicciones están muy contraídas. El SVM, con un rango intercuartílico de `r f2(iqr(pred_svm))`, casi nunca cruza los cortes de `r f2(cortes[1])` y `r f2(cortes[2])`, de modo que su clasificación en tres clases es pobre aunque su error de regresión sea parecido al de los demás. Por eso, la comparación definitiva entre modelos debe apoyarse en RMSE, MAE y R².
+- Los resultados dependen de los cortes, calculados con el entrenamiento.
+- Los hiperparámetros del SVM (`cost` = `r mejor_svm$cost`, `gamma` = `r mejor_svm$gamma`) quedaron en el borde de la rejilla explorada y se eligieron con 3 pliegues y `epsilon` fijo, por lo que el modelo evaluado no es necesariamente el mejor posible de su familia. Esto limita la conclusión sobre el SVM: es un resultado para esta configuración y no para el SVM en general.
 
-**Conclusión provisional (clasificación).** En el conjunto de prueba, el SVM clasifica correctamente el 34.9% de los juegos, lo mismo que la clase mayoritaria (kappa = 0.048), y es el de peor desempeño de los cuatro modelos. Su rasgo principal es una contracción extrema de las predicciones hacia el rating medio: clasifica como Medio al 88% de los juegos y casi no detecta los de rating bajo ni alto. El árbol de regresión obtuvo el mejor resultado (39.5%, kappa = 0.108), seguido de la regresión múltiple y el kNN, que son equivalentes. En todos los casos, el desempeño es débil en términos absolutos, coherente con la señal débil que mostró el EDA.
+**Conclusión provisional (clasificación).** En el conjunto de prueba, el SVM clasifica correctamente el `r pct(cm_svm$overall[["Accuracy"]])` de los juegos, prácticamente lo mismo que la clase mayoritaria (`r pct(cm_svm$overall[["AccuracyNull"]])`; kappa = `r f3(cm_svm$overall[["Kappa"]])`), y es el de peor desempeño en clasificación de los cuatro modelos. Su rasgo principal es una contracción fuerte de las predicciones hacia el rating medio: clasifica como Medio al `r prop(pred_clase_svm, "Medio")` de los juegos y casi no detecta los de rating bajo ni alto. El árbol de regresión obtuvo el mejor resultado (`r pct(cm_tree$overall[["Accuracy"]])`, kappa = `r f3(cm_tree$overall[["Kappa"]])`), seguido de la regresión múltiple y el kNN, que son equivalentes. En todos los casos, el desempeño es débil en términos absolutos, coherente con la señal débil que mostró el EDA.
 
-*Pendiente: añadir RMSE, MAE y R² de prueba de los cuatro modelos, y la conclusión final que integre regresión y clasificación.*
+**Regresión.** `r reg_txt(pred_svm)` La comparación de los cuatro modelos en regresión y la conclusión final están en la sección siguiente.
 
 ## Evaluación comparativa
 
@@ -1822,31 +1857,103 @@ resultados_test |>
   mutate(across(where(is.numeric), \(x) round(x, 4)))
 ```
 
+```{r}
+dir.create(here("Data", "Processed"), showWarnings = FALSE, recursive = TRUE)
+
+# 1) Predicciones de test de la parte 1, con id, para comparar de forma pareada con la parte 2
+pred_test_p1 <- tibble(
+  id         = test$id,
+  rating     = test$rating,
+  pred_lm    = as.numeric(pred_lm),
+  pred_knn   = as.numeric(pred_knn),
+  pred_arbol = as.numeric(pred_tree),
+  pred_svm   = as.numeric(pred_svm)
+)
+
+# Debe tratarse de los mismos juegos y en el mismo orden que la parte 2
+# (solo si la parte 2 ya se ejecutó; si no, la comprobación se hace allá)
+ruta_pred_p2 <- here("Data", "Processed", "gaming_2025_pred_test.csv")
+if (file.exists(ruta_pred_p2)) {
+  pred_test_p2 <- read_csv(ruta_pred_p2, col_select = c(id, rating), show_col_types = FALSE)
+  stopifnot(identical(pred_test_p1$id, pred_test_p2$id),
+            isTRUE(all.equal(pred_test_p1$rating, pred_test_p2$rating)))
+}
+
+write_csv(pred_test_p1, here("Data", "Processed", "gaming_2025_pred_test_p1.csv"))
+
+# 2) Métricas de test de la parte 1
+metricas_p1 <- resultados_test |>
+  left_join(clasificacion_test, by = "modelo") |>
+  mutate(rmse_base = rmse_base)
+
+write_csv(metricas_p1, here("Data", "Processed", "evaluacion_p1_test.csv"))
+
+# 3) Hiperparámetros elegidos y RMSE de validación cruzada de la parte 1
+hp_p1 <- tibble(
+  modelo = c("Regresión múltiple", "kNN", "Árbol de regresión", "SVM"),
+  hiperparametros = c(
+    "ninguno",
+    paste0("k = ", modelo_knn$bestTune$k),
+    "cp = 0.002, maxdepth = 4 (fijados a mano)",
+    paste0("cost = ", mejor_svm$cost, ", gamma = ", mejor_svm$gamma, ", epsilon = 0.2")
+  ),
+  # El árbol no se validó; el SVM se validó solo con los primeros 3 pliegues
+  rmse_cv = c(
+    modelo_lm$results$RMSE,
+    merge(modelo_knn$bestTune, modelo_knn$results)$RMSE,
+    NA_real_,
+    mejor_svm$rmse_cv
+  )
+)
+
+write_csv(hp_p1, here("Data", "Processed", "hiperparametros_p1.csv"))
+
+metricas_p1 |> mutate(across(where(is.numeric), \(x) round(x, 4)))
+hp_p1
+```
+
 ### Resultados en el conjunto de prueba
 
-| Modelo | RMSE | MAE | R² | R² (corr.²) | Mejora RMSE vs. línea base | Exactitud | Kappa | F1 prom. | Exact. balanceada prom. |
-|--------|--------|--------|--------|--------|--------|--------|--------|--------|--------|
-| Árbol de regresión | ≈ 0.3255 | 0.265 | 0.087 | 0.088 | 4.45% | 0.395 | 0.108 | 0.334 | 0.555 |
-| SVM | ≈ 0.3259 | 0.265 | 0.085 | 0.089 | 4.33% | 0.349 | 0.048 | 0.267 | 0.525 |
-| kNN | ≈ 0.3262 | 0.268 | 0.083 | 0.085 | 4.26% | 0.374 | 0.081 | 0.327 | 0.541 |
-| Regresión múltiple | 0.3265 | 0.267 | 0.082 | 0.085 | 4.16% | 0.376 | 0.084 | 0.334 | 0.543 |
+```{r}
+#| label: tabla-resultados-p1
+#| echo: false
+metricas_p1 |>
+  arrange(RMSE) |>
+  transmute(Modelo = modelo, RMSE = f4(RMSE), MAE = f3(MAE), `R²` = f3(R2),
+            `R² (corr.²)` = f3(R2_cor), `Mejora RMSE vs. línea base` = pct(mejora_RMSE_pct / 100),
+            Exactitud = f3(accuracy), Kappa = f3(kappa), `F1 prom.` = f3(F1_prom),
+            `Exact. balanceada prom.` = f3(bal_acc_prom)) |>
+  knitr::kable()
+```
 
-La línea base (predecir siempre la media del entrenamiento) tiene un RMSE de 0.3407 en `test`. El R² se calcula respecto a esa media, mientras que el R² (corr.²) es el cuadrado de la correlación entre valores observados y predichos.
+```{r}
+#| label: aux-final
+# Valores que se citan en el texto
+v <- \(m, col) metricas_p1[[col]][metricas_p1$modelo == m]
+r2_train_lm   <- summary(modelo_lm$finalModel)$r.squared
+r2a_train_lm  <- summary(modelo_lm$finalModel)$adj.r.squared
+r2_train_tree <- 1 - sum(residuals(modelo_tree)^2) / sum((train$rating - mean(train$rating))^2)
+r2_cv_knn     <- merge(modelo_knn$bestTune, modelo_knn$results)$Rsquared
+c(r2_train_lm = r2_train_lm, r2a_train_lm = r2a_train_lm,
+  r2_train_tree = r2_train_tree, r2_cv_knn = r2_cv_knn)
+```
+
+La línea base (predecir siempre la media del entrenamiento) tiene un RMSE de `r f4(rmse_base)` en `test`. El R² se calcula respecto a esa media, mientras que el R² (corr.²) es el cuadrado de la correlación entre valores observados y predichos.
 
 ### Desempeño en regresión
 
-- **Los cuatro modelos mejoran a la línea base, pero muy poco.** El RMSE baja entre un 4.2% y un 4.5%, es decir, de 0.341 a unos 0.326, una mejora de unas 0.015 unidades de `rating`, en una variable que va de 3.29 a 4.83. El R² de prueba está entre 0.082 y 0.087: ningún modelo explica ni el 9% de la variabilidad.
-- **Los modelos son prácticamente indistinguibles.** La diferencia de RMSE entre el mejor (árbol) y el peor (regresión múltiple) es de apenas 0.001, un 0.3%. Con 1,793 juegos de prueba, una diferencia de ese tamaño probablemente cae dentro del ruido muestral. El orden (árbol, SVM, kNN, regresión múltiple) es el mismo en RMSE, en R² y en mejora porcentual, pero no debe leerse como una jerarquía firme.
-- **MAE:** el árbol y el SVM empatan en 0.265 y los otros dos quedan en 0.267 y 0.268, nuevamente una diferencia de milésimas.
-- **El SVM tiene un sesgo que penaliza su R².** Su R² (0.085) es menor que su R² (corr.²) (0.089), el más alto de los cuatro. Esto se debe al sesgo de sus predicciones: su media es 3.936 frente a 3.915 observada, un exceso de 0.02 que explica la diferencia de unos 0.004 entre ambos indicadores. En los otros modelos el R² y el R² (corr.²) casi coinciden. Es decir, el SVM ordena los juegos al menos tan bien como el árbol, pero tiene un nivel sistemáticamente algo alto.
-- **Generalización.** Los resultados en `test` son coherentes con los de entrenamiento y validación cruzada: la regresión múltiple pasó de un R² de 0.108 en entrenamiento (0.092 ajustado) a 0.082 en prueba; el árbol, de ≈ 0.104 a 0.087; y el kNN tuvo un R² de 0.077 en validación cruzada y 0.083 en prueba. No hay señales de sobreajuste grave, y la pérdida entre entrenamiento y prueba es la esperable por el ajuste de muchos parámetros con señal débil.
+- **Los cuatro modelos mejoran a la línea base, pero muy poco.** El RMSE baja entre un `r pct(min(metricas_p1$mejora_RMSE_pct) / 100)` y un `r pct(max(metricas_p1$mejora_RMSE_pct) / 100)`, es decir, de `r f3(rmse_base)` a unos `r f3(mean(metricas_p1$RMSE))`, una mejora de unas `r f3(rmse_base - mean(metricas_p1$RMSE))` unidades de `rating`, en una variable que va de `r f2(min(df_modelo$rating))` a `r f2(max(df_modelo$rating))`. El R² de prueba está entre `r f3(min(metricas_p1$R2))` y `r f3(max(metricas_p1$R2))`: ningún modelo explica ni el 9% de la variabilidad.
+- **Los modelos son prácticamente indistinguibles.** La regresión múltiple y el kNN empatan con el menor RMSE (`r f4(min(metricas_p1$RMSE))`), y el SVM y el árbol quedan a no más de `r f4(max(metricas_p1$RMSE) - min(metricas_p1$RMSE))` de ellos. Con `r mil(nrow(test))` juegos de prueba, una diferencia de ese tamaño probablemente cae dentro del ruido muestral, así que el orden no debe leerse como una jerarquía firme.
+- **MAE:** el SVM tiene el menor (`r f4(v("SVM", "MAE"))`) y los otros tres quedan entre `r f4(min(metricas_p1$MAE[metricas_p1$modelo != "SVM"]))` y `r f4(max(metricas_p1$MAE))`, nuevamente una diferencia de milésimas.
+- **El SVM tiene un sesgo que penaliza su R².** Su R² (`r f3(v("SVM", "R2"))`) es menor que su R² (corr.²) (`r f3(v("SVM", "R2_cor"))`), el más alto de los cuatro. Se debe al sesgo de sus predicciones: su media es `r f3(mean(pred_svm))` frente a `r f3(mean(test$rating))` observada, un exceso de `r f3(mean(pred_svm) - mean(test$rating))`. En los otros modelos el R² y el R² (corr.²) casi coinciden. Es decir, el SVM ordena los juegos al menos tan bien como los demás, pero con un nivel sistemáticamente algo alto.
+- **Generalización.** La regresión múltiple pasó de un R² de `r f3(r2_train_lm)` en entrenamiento (`r f3(r2a_train_lm)` ajustado) a `r f3(v("Regresión múltiple", "R2"))` en prueba; el árbol, de `r f3(r2_train_tree)` a `r f3(v("Árbol de regresión", "R2"))`; y el kNN tuvo un R² de `r f3(r2_cv_knn)` en validación cruzada y `r f3(v("kNN", "R2"))` en prueba. La pérdida entre entrenamiento y prueba es la esperable al estimar muchos parámetros con señal débil.
 
 ### Desempeño en clasificación
 
-- **El orden cambia.** En clasificación en tres clases (terciles de `rating`), el mejor es el árbol (exactitud de 0.395 y kappa de 0.108), seguido de la regresión múltiple (0.376) y el kNN (0.374), y el SVM queda último (0.349), con una exactitud igual a la de predecir siempre la clase más frecuente (0.349).
-- **Por qué el SVM empeora tanto.** Sus predicciones son las más concentradas de los cuatro modelos (rango intercuartílico de 0.13, frente a 0.17 del kNN, 0.22 del árbol y mucho más para la regresión múltiple en relación con su dispersión) y rara vez cruzan los cortes de 3.80 y 4.08: clasifica como Medio al 88% de los juegos. La discretización penaliza justo esa contracción, aunque su error de regresión sea de los más bajos.
-- **Qué hace distinto el árbol.** Detecta mucho mejor los juegos de rating bajo (sensibilidad de 0.50, frente a 0.08 a 0.29 en los demás), porque su hoja más grande tiene una predicción de 3.78, justo bajo el corte de Bajo. A cambio, casi no detecta los de rating alto (sensibilidad de 0.03).
-- **Patrón común.** Los cuatro modelos mandan entre el 66% y el 88% de los juegos a la clase Medio, y tienen kappas por debajo de 0.11, es decir, un acuerdo apenas superior al azar. Esta evaluación es un complemento: depende de los cortes elegidos y descarta información, por lo que las métricas de regresión son las más fiables para comparar.
+- **El orden cambia.** En clasificación en tres clases (terciles de `rating`), el mejor es el árbol (exactitud de `r f3(v("Árbol de regresión", "accuracy"))` y kappa de `r f3(v("Árbol de regresión", "kappa"))`), seguido del kNN (`r f3(v("kNN", "accuracy"))`) y la regresión múltiple (`r f3(v("Regresión múltiple", "accuracy"))`), y el SVM queda último (`r f3(v("SVM", "accuracy"))`), con una exactitud prácticamente igual a la de predecir siempre la clase más frecuente (`r f3(cm_svm$overall[["AccuracyNull"]])`).
+- **Por qué el SVM empeora tanto.** Sus predicciones están muy concentradas (rango intercuartílico de `r f2(iqr(pred_svm))`, frente a `r f2(iqr(pred_knn))` del kNN, `r f2(iqr(pred_tree))` del árbol y `r f2(iqr(pred_lm))` de la regresión múltiple) y rara vez cruzan los cortes de `r f2(cortes[1])` y `r f2(cortes[2])`: clasifica como Medio al `r prop(pred_clase_svm, "Medio")` de los juegos. La discretización penaliza justo esa contracción, aunque su error de regresión sea parecido al de los demás.
+- **Qué hace distinto el árbol.** Detecta mucho mejor los juegos de rating bajo (sensibilidad de `r f2(cl(cm_tree, "Bajo", "Sensitivity"))`, frente a `r f2(cl(cm_svm, "Bajo", "Sensitivity"))` a `r f2(cl(cm_knn, "Bajo", "Sensitivity"))` en los demás), porque su hoja más frecuente tiene una predicción de `r names(hojas_te)[1]`, justo bajo el corte de Bajo. A cambio, casi no detecta los de rating alto (sensibilidad de `r f2(cl(cm_tree, "Alto", "Sensitivity"))`).
+- **Patrón común.** Los cuatro modelos mandan entre el `r pct(min(medio_pct))` y el `r pct(max(medio_pct))` de los juegos a la clase Medio, y tienen kappas por debajo de 0.10, es decir, un acuerdo apenas superior al azar. Esta evaluación es un complemento: depende de los cortes elegidos y descarta información, por lo que las métricas de regresión son las más fiables para comparar.
 
 ### Comparación práctica de los modelos
 
@@ -1854,17 +1961,17 @@ La línea base (predecir siempre la media del entrenamiento) tiene un RMSE de 0.
 |---------------|---------------|---------------|---------------|---------------|
 | Interpretabilidad | Alta (coeficientes) | Nula | Alta (reglas y gráfico) | Nula |
 | Costo de ajuste | Segundos | Minutos | \~1 segundo | El más alto (decenas de minutos con `caret`; menos con `e1071` y una rejilla reducida) |
-| Costo de predicción | Mínimo | Alto (distancias contra todo el entrenamiento) | Mínimo | Alto (5,970 vectores de soporte) |
+| Costo de predicción | Mínimo | Alto (distancias contra todo el entrenamiento) | Mínimo | Alto (`r mil(modelo_svm$tot.nSV)` vectores de soporte) |
 | Relaciones no lineales | No | Sí | Sí | Sí |
 | Estabilidad | Alta | Media | Baja (sensible a los datos) | Media |
 | Hiperparámetros | Ninguno | *k* | `cp` y profundidad (fijados a mano) | `cost` y `gamma` (en el borde de la rejilla) |
 
 ### Conclusiones
 
-1.  **Con estas variables, `rating` es muy difícil de predecir.** Los cuatro modelos, de familias muy distintas (lineal, local, por particiones y con kernel), alcanzan prácticamente el mismo error de prueba, con una mejora de \~4% sobre la media y un R² cercano al 8%. Que enfoques tan diferentes converjan al mismo resultado sugiere que el límite está en la información de los predictores y no en el algoritmo, lo que concuerda con las correlaciones débiles del EDA.
-2.  **Ningún modelo es claramente superior en regresión.** El árbol obtiene los mejores números en la mayoría de métricas, pero su ventaja sobre la regresión múltiple (0.001 de RMSE) es mínima y no debería presentarse como una diferencia real sin una prueba que la respalde.
-3.  **Se recomienda el árbol de regresión como modelo de esta versión,** por tres razones: obtiene los mejores resultados o empata en casi todas las métricas, es el más barato de ajustar y su estructura se puede leer y explicar. La regresión múltiple es una alternativa igualmente defendible, con la ventaja de ofrecer coeficientes y de ser el punto de referencia natural. El kNN y el SVM, más costosos y sin interpretación, no aportan una mejora que los justifique.
-4.  **La expectativa inicial se cumplió solo en parte.** Se esperaba un R² bajo y un RMSE cercano a la línea base en los cuatro modelos, lo que se confirmó. También se anticipó que el kNN sería el más afectado por las 131 columnas, pero en la práctica quedó a la par del resto.
+1.  **Con estas variables, `rating` es muy difícil de predecir.** Los cuatro modelos, de familias muy distintas (lineal, local, por particiones y con kernel), alcanzan prácticamente el mismo error de prueba, con una mejora de `r pct(min(metricas_p1$mejora_RMSE_pct) / 100)` a `r pct(max(metricas_p1$mejora_RMSE_pct) / 100)` sobre la media y un R² de prueba de `r f3(min(metricas_p1$R2))` a `r f3(max(metricas_p1$R2))`. Que enfoques tan diferentes converjan al mismo resultado sugiere que el límite está en la información de los predictores y no en el algoritmo, lo que concuerda con las correlaciones débiles del EDA.
+2.  **Ningún modelo es claramente superior en regresión.** La regresión múltiple y el kNN tienen el menor RMSE (`r f4(min(metricas_p1$RMSE))`), pero el SVM y el árbol quedan a no más de `r f4(max(metricas_p1$RMSE) - min(metricas_p1$RMSE))`, una diferencia que no debería presentarse como real sin una prueba que la respalde.
+3.  **Se recomienda la regresión múltiple como modelo de esta versión,** por tres razones: empata con el menor RMSE de prueba, es el modelo más simple y barato de ajustar, y sus coeficientes se pueden interpretar. Además, es el punto de referencia natural para las partes siguientes. El árbol de regresión es una alternativa si interesa la clasificación en terciles (tiene la mayor exactitud y el mayor kappa) o una explicación en forma de reglas, a costa de un RMSE algo mayor. El kNN y el SVM, más costosos y sin interpretación, no aportan una mejora que los justifique.
+4.  **La expectativa inicial se cumplió solo en parte.** Se esperaba un R² bajo y un RMSE cercano a la línea base en los cuatro modelos, lo que se confirmó. También se anticipó que el kNN sería el más afectado por las 131 columnas, pero en la práctica empató con la regresión múltiple en el menor RMSE.
 
 ### Limitaciones
 

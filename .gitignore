@@ -9,3 +9,6 @@ _freeze/
 
 # Configuración local de Positron/VS Code
 .vscode/
+
+# Caché de variables de la parte 4 (se regenera con R/p4_01_caracteristicas.R)
+Data/Cache/
